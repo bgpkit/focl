@@ -29,7 +29,7 @@ libc = "0.2"
 aws-config = "1"
 aws-sdk-s3 = "1"
 aws-types = "1"
-bgpkit-parser = "0.23"
+bgpkit-parser = "0.25.0-beta.2"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 flate2 = "1"
