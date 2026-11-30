@@ -1979,6 +1979,7 @@ fn end_of_rib(family: Afi) -> BgpMessage {
             labeled_prefixes: None,
             link_state_nlris: None,
             flowspec_nlris: None,
+            evpn_nlris: None,
         })
         .into(),
     );
@@ -2200,6 +2201,7 @@ fn build_withdraw_updates(
                     labeled_prefixes: None,
                     link_state_nlris: None,
                     flowspec_nlris: None,
+                    evpn_nlris: None,
                 })
                 .into(),
             );
