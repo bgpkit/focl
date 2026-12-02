@@ -31,6 +31,7 @@ The project consists of:
 - [x] Runtime prefix announce/withdraw via `focl prefix` (in-memory overrides)
 - [x] Full BGP FSM with proper timers (hold/keepalive)
 - [x] Active and passive peer modes
+- [x] Dynamic peers: accept sessions from any address in a configured prefix (`[[peer_ranges]]`)
 - [x] Route refresh capability
 - [x] MRT archive support (BGP4MP, TableDumpV2)
 - [x] BMP export of both directions to a monitoring station (RFC 7854, Adj-RIB-Out per RFC 8671; `docs/bmp-export.md`)
@@ -39,6 +40,7 @@ The project consists of:
 
 ### In Progress / Planned
 
+- [ ] Reload peer config (add, remove and change peers, peer ranges and their auth keys without a restart)
 - [ ] Graceful restart capability
 - [ ] eBGP multihop support
 - [ ] Import/export policy framework
@@ -243,6 +245,40 @@ nstat -az | grep -E 'TCPAO(Good|Bad|KeyNotFound|Required)'
   `ao_required`, or an accepted session whose keys were copied from such a
   listener.
 
+## Dynamic Peers
+
+A `[[peer_ranges]]` entry makes focld accept a BGP session from any address
+inside a prefix, the way BIRD's `neighbor range` or FRR's `bgp listen range`
+does. A network with many nodes can then peer from whichever addresses it
+uses, without one `[[peers]]` entry per node:
+
+```toml
+[[peer_ranges]]
+name = "operator-x"
+prefix = "2001:db8:100::/64"   # the network address
+remote_as = 64500              # every peer's OPEN has to carry this AS
+max_peers = 100                # sessions this range holds at once
+# password = "..."             # or [[peer_ranges.tcp_ao_keys]], as for a peer
+```
+
+A connection from inside the prefix becomes a peer, keyed by its address,
+for as long as its session lasts: `focl peer list` shows it with its `range`,
+and its updates are archived like any other peer's. When the session ends the
+peer is forgotten, with its Adj-RIB-In. A range only accepts: its sessions
+are passive, so it needs `listen = true`.
+
+* A configured `[[peers]]` address inside a range is matched as that peer,
+  unless the range authenticates. The kernel keys a range's TCP-MD5 password
+  or TCP-AO keys by prefix, so they would apply to that peer's connections too,
+  and config validation rejects the combination.
+* Ranges may not overlap. Each one's prefix has to be its network address
+  (`2001:db8:100::/64`, not `2001:db8:100::1/64`).
+* A connection beyond `max_peers` is dropped with a log line. A peer that
+  already has a session can always replace it.
+* `focl peer reset <address>` on a dynamic peer drops its session, and with
+  it the peer.
+* Changing a range requires a restart.
+
 ## Development
 
 ### Running Tests
@@ -306,6 +342,24 @@ cargo clippy --no-default-features
 
 A key that a `[[peers]]` or `[[peers.tcp_ao_keys]]` table does not know is a
 config error, so a misspelled `password` cannot leave a peer unauthenticated.
+
+### Peer Range Settings
+
+See [Dynamic Peers](#dynamic-peers).
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `name` | string | required | Range name, shown as each dynamic peer's `range` |
+| `prefix` | string | required | IP prefix the peers connect from (network address) |
+| `remote_as` | u32 | required | Peer AS number |
+| `local_as` | u32 | global.asn | Override local AS |
+| `max_peers` | u32 | 100 | Sessions the range holds at once |
+| `hold_time_secs` | u16 | 90 | BGP hold timer |
+| `password` | string | none | TCP-MD5 password (1-80 bytes) for the whole prefix |
+| `tcp_ao_keys` | array | none | TCP-AO keys for the whole prefix, as for a peer |
+| `route_refresh` | bool | true | Enable route refresh |
+
+Unknown keys are a config error here too.
 
 ### Prefix Settings
 

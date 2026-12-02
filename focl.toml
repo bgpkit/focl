@@ -13,6 +13,13 @@ remote_as = 65002
 remote_port = 179
 local_address = "0.0.0.0:0"
 
+# Accept a session from any address in a prefix (dynamic peers).
+# [[peer_ranges]]
+# name = "operator-x"
+# prefix = "2001:db8:100::/64"
+# remote_as = 64500
+# max_peers = 100
+
 [[prefixes]]
 network = "203.0.113.0/24"
 

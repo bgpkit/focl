@@ -126,6 +126,22 @@ root = "/data/mrt"
 Neighbor side (GoBGP): one `[[neighbors]]` block pointing here, or BIRD
 `protocol bgp focl { local as 65002; neighbor 198.51.100.10 as 65001; }`.
 
+When the neighbor runs many nodes that each connect from their own address
+in one prefix, accept the whole prefix instead of listing every node:
+
+```toml
+[[peer_ranges]]
+name = "lab-fleet"
+prefix = "2001:db8:100::/64"  # each node connects from an address in here
+remote_as = 65002
+max_peers = 64
+password = "[REDACTED]"       # optional; covers the whole prefix
+```
+
+Each node that connects shows up in `focl peer list` with `range =
+"lab-fleet"` until its session ends. The listener has to take IPv6 here
+(`listen_addr = "[::]:179"`).
+
 ## Example 3: fleet daemon (systemd) and Docker
 
 ```ini

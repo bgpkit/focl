@@ -56,6 +56,45 @@ or kernel protocol, BIRD has no IGP route to resolve the next hop with.
 Interop OK: focld <-> BIRD over TCP-AO in both directions, both RFC 5926 algorithms
 ```
 
+## Dynamic peers against BIRD (Linux)
+
+`scripts/interop/run_bird_ranges.sh` checks `[[peer_ranges]]` against BIRD.
+One BIRD runs several BGP sessions, each from its own address (127.0.0.2-4,
+and ::1), the way a network's nodes dial in from one prefix. focld is
+127.0.0.1. There are three runs:
+
+1. **dual-stack**: focld listens on `[::]` with two ranges.
+   * An IPv4 range `127.0.0.0/24` with `max_peers = 2` and three BIRD
+     sessions. Exactly two get in, and the third stays out while BIRD keeps
+     retrying.
+   * An IPv6 range `::/64`, which BIRD reaches from ::1.
+
+   The run checks routes in both directions. Once BIRD drops one of the
+   admitted sessions (`birdc disable`), focld forgets that peer and the
+   waiting session takes its slot.
+2. **md5**: one TCP-MD5 password covers the range. Two correctly keyed
+   sessions get in, and one with the wrong password stays out while the
+   kernel's `TCPMD5Failure` counter rises.
+3. **tcp-ao**: the same with TCP-AO keys and `TCPAOBad`. It is skipped when
+   focld reports a kernel without TCP-AO.
+
+Prereqs:
+* BIRD 2.17+ or 3.1+, as for the TCP-AO script.
+* `jq`, which reads `focl peer list`.
+* Linux, for the extra loopback addresses.
+
+It runs unprivileged and was tested with BIRD 3.4.0. Each BIRD session `nodeN`
+listens on `BIRD_PORT + N`: BIRD shares a listening socket between the
+sessions on one port, and their identical TCP-AO keys cannot share one.
+
+The IPv6 session runs from ::1 to ::1, so BIRD's next-hop-self would equal its
+neighbor's address, a NEXT_HOP BIRD refuses to send. Its IPv6 channel sets
+`next hop address` to work around that.
+
+```text
+Interop OK: BIRD sessions from inside focld's peer ranges, IPv4 and IPv6, unauthenticated, TCP-MD5 and TCP-AO
+```
+
 ## Useful overrides
 
 ```bash

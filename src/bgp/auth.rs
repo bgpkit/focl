@@ -119,10 +119,41 @@ fn tcp_ao_error(action: &str, error: std::io::Error) -> anyhow::Error {
     }
 }
 
+/// The prefix length that covers `address` alone, in the family the kernel
+/// files its key under: a v4-mapped address is keyed as IPv4.
+pub fn host_prefix_len(address: std::net::IpAddr) -> u8 {
+    match address.to_canonical() {
+        std::net::IpAddr::V4(_) => 32,
+        std::net::IpAddr::V6(_) => 128,
+    }
+}
+
 /// Set TCP-MD5 signature on a socket for BGP authentication (RFC 2385)
-#[cfg(target_os = "linux")]
 pub fn set_tcp_md5_signature(socket_fd: i32, peer_addr: &SocketAddr, password: &str) -> Result<()> {
-    use linux_raw_sys::net::{tcp_md5sig, TCP_MD5SIG, TCP_MD5SIG_MAXKEYLEN};
+    set_tcp_md5_prefix_signature(
+        socket_fd,
+        peer_addr,
+        host_prefix_len(peer_addr.ip()),
+        password,
+    )
+}
+
+/// Sets a TCP-MD5 key (RFC 2385) for every address in the prefix of
+/// `prefix_len` bits at `network`, counted in the family the kernel files the
+/// key under (at most 32 for a v4-mapped `network`). A host-length prefix
+/// takes plain `TCP_MD5SIG`, a shorter one `TCP_MD5SIG_EXT` with a prefix
+/// length (Linux 4.13+). The kernel picks the longest prefix that matches a
+/// connection.
+#[cfg(target_os = "linux")]
+pub fn set_tcp_md5_prefix_signature(
+    socket_fd: i32,
+    network: &SocketAddr,
+    prefix_len: u8,
+    password: &str,
+) -> Result<()> {
+    use linux_raw_sys::net::{
+        tcp_md5sig, TCP_MD5SIG, TCP_MD5SIG_EXT, TCP_MD5SIG_FLAG_PREFIX, TCP_MD5SIG_MAXKEYLEN,
+    };
 
     let password = password.as_bytes();
     if password.len() > TCP_MD5SIG_MAXKEYLEN as usize {
@@ -130,19 +161,26 @@ pub fn set_tcp_md5_signature(socket_fd: i32, peer_addr: &SocketAddr, password: &
     }
     // SAFETY: tcp_md5sig is plain old data, for which all zeroes is valid.
     let mut md5sig: tcp_md5sig = unsafe { std::mem::zeroed() };
-    write_peer_addr(&mut md5sig.tcpm_addr, peer_addr);
+    write_peer_addr(&mut md5sig.tcpm_addr, network);
     md5sig.tcpm_keylen = password.len() as u16;
     md5sig.tcpm_key[..password.len()].copy_from_slice(password);
 
-    set_tcp_option(socket_fd, TCP_MD5SIG, &md5sig)
-        .map_err(|err| anyhow::anyhow!("failed to set TCP_MD5SIG: {}", err))
+    if prefix_len == host_prefix_len(network.ip()) {
+        return set_tcp_option(socket_fd, TCP_MD5SIG, &md5sig)
+            .map_err(|err| anyhow::anyhow!("failed to set TCP_MD5SIG: {}", err));
+    }
+    md5sig.tcpm_flags = TCP_MD5SIG_FLAG_PREFIX as u8;
+    md5sig.tcpm_prefixlen = prefix_len;
+    set_tcp_option(socket_fd, TCP_MD5SIG_EXT, &md5sig)
+        .map_err(|err| anyhow::anyhow!("failed to set TCP_MD5SIG_EXT for a /{prefix_len}: {err}"))
 }
 
 /// Stub implementation for non-Linux platforms
 #[cfg(not(target_os = "linux"))]
-pub fn set_tcp_md5_signature(
+pub fn set_tcp_md5_prefix_signature(
     _socket_fd: i32,
-    _peer_addr: &SocketAddr,
+    _network: &SocketAddr,
+    _prefix_len: u8,
     _password: &str,
 ) -> Result<()> {
     anyhow::bail!("TCP-MD5 authentication is only supported on Linux (RFC 2385)")
@@ -153,10 +191,30 @@ pub fn set_tcp_md5_signature(
 /// rejects a key address that carries a port. `make_current` signs with this
 /// key and requests it from the peer; it is only valid before the handshake,
 /// and never on a listening socket.
-#[cfg(target_os = "linux")]
 pub fn add_tcp_ao_key(
     socket_fd: i32,
     peer_addr: &SocketAddr,
+    key: &TcpAoKeyConfig,
+    make_current: bool,
+) -> Result<()> {
+    add_tcp_ao_prefix_key(
+        socket_fd,
+        peer_addr,
+        host_prefix_len(peer_addr.ip()),
+        key,
+        make_current,
+    )
+}
+
+/// Adds one TCP-AO master key tuple for every address in the prefix of
+/// `prefix_len` bits at `network`, counted in the family the kernel files the
+/// key under (at most 32 for a v4-mapped `network`). The kernel refuses a
+/// `network` with host bits set. See `add_tcp_ao_key` for the rest.
+#[cfg(target_os = "linux")]
+pub fn add_tcp_ao_prefix_key(
+    socket_fd: i32,
+    network: &SocketAddr,
+    prefix_len: u8,
     key: &TcpAoKeyConfig,
     make_current: bool,
 ) -> Result<()> {
@@ -168,7 +226,7 @@ pub fn add_tcp_ao_key(
     }
     // SAFETY: tcp_ao_add is plain old data, for which all zeroes is valid.
     let mut add: tcp_ao_add = unsafe { std::mem::zeroed() };
-    write_peer_addr(&mut add.addr, &SocketAddr::new(peer_addr.ip(), 0));
+    write_peer_addr(&mut add.addr, &SocketAddr::new(network.ip(), 0));
     for (dst, src) in add
         .alg_name
         .iter_mut()
@@ -177,10 +235,7 @@ pub fn add_tcp_ao_key(
         *dst = src as _;
     }
     // A v4-mapped address on an AF_INET6 socket is keyed as IPv4.
-    add.prefix = match peer_addr.ip().to_canonical() {
-        std::net::IpAddr::V4(_) => 32,
-        std::net::IpAddr::V6(_) => 128,
-    };
+    add.prefix = prefix_len;
     add.sndid = key.send_id;
     add.rcvid = key.recv_id;
     add.maclen = TCP_AO_MAC_LEN;
@@ -203,9 +258,10 @@ pub fn add_tcp_ao_key(
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn add_tcp_ao_key(
+pub fn add_tcp_ao_prefix_key(
     _socket_fd: i32,
-    _peer_addr: &SocketAddr,
+    _network: &SocketAddr,
+    _prefix_len: u8,
     _key: &TcpAoKeyConfig,
     _make_current: bool,
 ) -> Result<()> {
@@ -414,6 +470,53 @@ mod tests {
         }
         let md5_peer = SocketAddr::new(Ipv4Addr::new(192, 0, 2, 2).to_ipv6_mapped().into(), 179);
         set_tcp_md5_signature(fd, &md5_peer, "md5").expect("v4-mapped MD5 key");
+    }
+
+    /// A peer range's key covers its prefix. On a dual-stack listener an
+    /// IPv4 prefix goes in v4-mapped with its IPv4 length.
+    #[test]
+    fn listener_takes_prefix_keys() {
+        let listener = std::net::TcpListener::bind("[::]:0").expect("bind [::]:0");
+        let fd = listener.as_raw_fd();
+        let v4_mapped = SocketAddr::new(Ipv4Addr::new(192, 0, 2, 0).to_ipv6_mapped().into(), 179);
+        let v6: SocketAddr = "[2001:db8:100::]:179".parse().unwrap();
+        set_tcp_md5_prefix_signature(fd, &v4_mapped, 24, "md5").expect("v4-mapped /24");
+        set_tcp_md5_prefix_signature(fd, &v6, 64, "md5").expect("IPv6 /64");
+        assert!(
+            set_tcp_md5_prefix_signature(fd, &v4_mapped, 33, "md5").is_err(),
+            "a v4-mapped key counts its prefix in IPv4 bits"
+        );
+
+        if !tcp_ao_supported() {
+            eprintln!("skipping the TCP-AO part: kernel has no TCP-AO");
+            return;
+        }
+        let v4_mapped =
+            SocketAddr::new(Ipv4Addr::new(198, 51, 100, 0).to_ipv6_mapped().into(), 179);
+        let v6: SocketAddr = "[2001:db8:200::]:179".parse().unwrap();
+        add_tcp_ao_prefix_key(
+            fd,
+            &v4_mapped,
+            24,
+            &key(1, 1, TcpAoAlgorithm::HmacSha1_96),
+            false,
+        )
+        .expect("v4-mapped /24");
+        add_tcp_ao_prefix_key(fd, &v6, 64, &key(1, 1, TcpAoAlgorithm::Aes128Cmac96), false)
+            .expect("IPv6 /64");
+        // Why a range's prefix has to be its network address.
+        let host_bits: SocketAddr = "[2001:db8:300::1]:179".parse().unwrap();
+        assert!(
+            add_tcp_ao_prefix_key(
+                fd,
+                &host_bits,
+                64,
+                &key(1, 1, TcpAoAlgorithm::HmacSha1_96),
+                false
+            )
+            .is_err(),
+            "the kernel refuses a TCP-AO prefix with host bits set"
+        );
     }
 
     #[test]

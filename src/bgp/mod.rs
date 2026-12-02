@@ -28,7 +28,7 @@ use crate::archive::types::{
 use crate::archive::{ArchiveService, RibSnapshotSource, SnapshotInputFuture};
 use crate::bmp::wire::{self as bmp_wire, PeerHeader};
 use crate::bmp::ExportHandle;
-use crate::config::{FoclConfig, PeerConfig, TcpAoKeyConfig};
+use crate::config::{FoclConfig, PeerConfig, PeerRangeConfig, TcpAoKeyConfig};
 use crate::types::{Event, EventEnvelope, PeerAuthMode, PeerState};
 
 mod auth;
@@ -60,6 +60,10 @@ pub struct PeerInfo {
     pub listener_key_error: Option<String>,
     pub advertised_prefixes: usize,
     pub established_at: Option<i64>,
+    /// The `[[peer_ranges]]` entry a dynamic peer connected through; `None`
+    /// for a configured peer.
+    #[serde(default)]
+    pub range: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +82,25 @@ struct PeerRuntime {
     /// snapshot Peer entry carries it; it is unspecified until a session has
     /// presented an OPEN.
     remote_bgp_id: Option<Ipv4Addr>,
+    /// Counts the sessions the listener has handed this peer, so the end of
+    /// a session it replaced cannot forget a dynamic peer the new one holds.
+    generation: u64,
+}
+
+/// A `[[peer_ranges]]` entry with its prefix parsed.
+#[derive(Debug)]
+struct PeerRange {
+    cfg: PeerRangeConfig,
+    network: IpNet,
+}
+
+/// An accepted connection's claim on its peer: the settings its session runs
+/// with, the task it replaces, and the generation it holds.
+struct SessionClaim {
+    peer: PeerConfig,
+    old_task: Option<JoinHandle<()>>,
+    generation: u64,
+    dynamic: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -520,6 +543,8 @@ struct BgpServiceInner {
     /// Established sessions that accept runtime route changes, keyed by peer address.
     session_ops: RwLock<HashMap<String, SessionHandle>>,
     peers: RwLock<HashMap<String, PeerRuntime>>,
+    /// Prefixes whose connections make a dynamic peer; fixed at startup.
+    ranges: Vec<PeerRange>,
     rib_in: RwLock<HashMap<String, IpnetTrie<AdjRibValue>>>,
     session_local_ips: RwLock<HashMap<String, IpAddr>>,
     event_tx: broadcast::Sender<EventEnvelope>,
@@ -568,11 +593,13 @@ impl BgpService {
         // `FoclConfig::load` validates, but a config built in code arrives
         // unchecked, and `peer_auth` relies on a peer naming one mechanism.
         cfg.validate().context("invalid configuration")?;
-        // Only a peer that authenticates with TCP-AO depends on the kernel
-        // option: a host that cannot answer the probe must not refuse a
+        // Only a peer or range that authenticates with TCP-AO depends on the
+        // kernel option: a host that cannot answer the probe must not refuse a
         // configuration that never asks for it.
-        if let Some(supported) = probe_kernel_tcp_ao(&cfg.peers, auth::tcp_ao_probe)? {
-            require_tcp_ao_support(&cfg.peers, supported)?;
+        if let Some(supported) =
+            probe_kernel_tcp_ao(&cfg.peers, &cfg.peer_ranges, auth::tcp_ao_probe)?
+        {
+            require_tcp_ao_support(&cfg.peers, &cfg.peer_ranges, supported)?;
         }
         let router_id = cfg
             .global
@@ -580,6 +607,16 @@ impl BgpService {
             .parse::<Ipv4Addr>()
             .context("global.router_id must be IPv4")?;
         let prefixes = parse_prefix_entries(cfg)?;
+        let ranges = cfg
+            .peer_ranges
+            .iter()
+            .map(|range| {
+                Ok(PeerRange {
+                    network: range.network()?,
+                    cfg: range.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         let inner = Arc::new(BgpServiceInner {
             global_asn: cfg.global.asn,
             router_id,
@@ -587,6 +624,7 @@ impl BgpService {
             prefix_ops: Mutex::new(()),
             session_ops: RwLock::new(HashMap::new()),
             peers: RwLock::new(HashMap::new()),
+            ranges,
             rib_in: RwLock::new(HashMap::new()),
             session_local_ips: RwLock::new(HashMap::new()),
             event_tx,
@@ -629,13 +667,46 @@ impl BgpService {
     }
 
     fn make_runtime(&self, peer_cfg: PeerConfig) -> PeerRuntime {
-        let local_as = peer_cfg.local_as.unwrap_or(self.inner.global_asn);
-        let auth = peer_auth(&peer_cfg);
-        let info = PeerInfo {
+        let info = self.peer_info(&peer_cfg, peer_auth(&peer_cfg), None);
+        let task = (!peer_cfg.passive).then(|| self.spawn_active_loop(peer_cfg.clone()));
+        PeerRuntime {
+            info,
+            cfg: peer_cfg,
+            task,
+            remote_bgp_id: None,
+            generation: 0,
+        }
+    }
+
+    /// The runtime of a peer that connected from `address` inside `range`.
+    /// It authenticates with the range's key, which only the range holds.
+    fn make_dynamic_runtime(&self, range: &PeerRange, address: String) -> PeerRuntime {
+        let peer_cfg = range.cfg.peer_config(address);
+        let info = self.peer_info(
+            &peer_cfg,
+            range_auth(&range.cfg),
+            Some(range.cfg.name.clone()),
+        );
+        PeerRuntime {
+            info,
+            cfg: peer_cfg,
+            task: None,
+            remote_bgp_id: None,
+            generation: 0,
+        }
+    }
+
+    fn peer_info(
+        &self,
+        peer_cfg: &PeerConfig,
+        auth: Option<PeerAuth<'_>>,
+        range: Option<String>,
+    ) -> PeerInfo {
+        PeerInfo {
             address: peer_cfg.address.clone(),
             name: peer_cfg.name.clone(),
             remote_as: peer_cfg.remote_as,
-            local_as,
+            local_as: peer_cfg.local_as.unwrap_or(self.inner.global_asn),
             remote_port: peer_cfg.remote_port,
             passive: peer_cfg.passive,
             auth_enabled: auth.is_some(),
@@ -649,12 +720,7 @@ impl BgpService {
             listener_key_error: None,
             advertised_prefixes: 0,
             established_at: None,
-        };
-        PeerRuntime {
-            info,
-            cfg: peer_cfg,
-            task: None,
-            remote_bgp_id: None,
+            range,
         }
     }
 
@@ -675,10 +741,12 @@ impl BgpService {
         // in `accept_inbound`.
         let local_addr = socket.local_addr()?;
         let v6_only = local_addr.is_ipv6() && listener_v6_only(socket.as_raw_fd());
+        let mut listener_keys = listener_auth_keys(peers);
+        listener_keys.extend(range_auth_keys(&self.inner.ranges));
         let (unkeyed, failures) = install_listener_auth_keys(
             local_addr,
             socket.as_raw_fd(),
-            &listener_auth_keys(peers),
+            &listener_keys,
             v6_only,
         );
         // Record a key that never reached the socket, and a passive peer that
@@ -697,6 +765,11 @@ impl BgpService {
             );
             self.set_peer_state(&peer.address, PeerState::Idle, Some(error), None)
                 .await;
+        }
+        // A range has no peer to carry a refused key until one connects, and
+        // then it is refused: the install already logged why.
+        for range in unreachable_ranges(local_addr, &self.inner.ranges, v6_only) {
+            tracing::warn!(range=%range.cfg.name, prefix=%range.network, listener=%local_addr, "peer range can never connect: the BGP listener does not take connections of its address family");
         }
         let listener = socket
             .listen(LISTEN_BACKLOG)
@@ -755,80 +828,178 @@ impl BgpService {
     }
 
     /// Runs a session on an accepted connection. `unkeyed` holds the peers
-    /// whose authentication key the listener could not take.
+    /// (as host prefixes) and the ranges whose authentication key the
+    /// listener could not take.
     async fn accept_inbound(
         &self,
         stream: TcpStream,
         remote: SocketAddr,
-        unkeyed: &HashSet<IpAddr>,
+        unkeyed: &HashSet<IpNet>,
     ) {
         // A dual-stack listener reports IPv4 peers v4-mapped.
         let remote_ip = remote.ip().to_canonical();
-        let peer = {
+        let configured = {
             let peers = self.inner.peers.read().await;
             peers
                 .values()
                 .find(|runtime| {
-                    runtime.cfg.enabled && peer_address_matches(&runtime.cfg.address, remote_ip)
+                    runtime.info.range.is_none()
+                        && runtime.cfg.enabled
+                        && peer_address_matches(&runtime.cfg.address, remote_ip)
                 })
                 .map(|runtime| runtime.cfg.clone())
         };
-        let Some(peer) = peer else {
-            tracing::warn!(remote=%remote, "dropping inbound BGP connection from unconfigured peer");
-            return;
+        // Authentication comes before the collision handling below: a
+        // connection that fails it must not tear down an authenticated
+        // session the peer already has.
+        let claim = match configured {
+            Some(peer) => {
+                let keyed = !unkeyed.contains(&IpNet::from(remote_ip));
+                if let Err(error) =
+                    authenticate_inbound(&stream, &peer.address, peer_auth(&peer), keyed)
+                {
+                    tracing::warn!(peer=%peer.address, error=%error, "dropping inbound BGP connection that failed authentication");
+                    return;
+                }
+                self.claim_configured_peer(peer).await
+            }
+            None => {
+                // A configured peer inside a range wins over it, above.
+                let Some(range) = self
+                    .inner
+                    .ranges
+                    .iter()
+                    .find(|range| range.network.contains(&remote_ip))
+                else {
+                    tracing::warn!(remote=%remote, "dropping inbound BGP connection from unconfigured peer");
+                    return;
+                };
+                let address = remote_ip.to_string();
+                let keyed = !unkeyed.contains(&range.network);
+                if let Err(error) =
+                    authenticate_inbound(&stream, &address, range_auth(&range.cfg), keyed)
+                {
+                    tracing::warn!(peer=%address, range=%range.cfg.name, error=%error, "dropping inbound BGP connection that failed authentication");
+                    return;
+                }
+                let Some(claim) = self.claim_dynamic_peer(range, address).await else {
+                    tracing::warn!(remote=%remote, range=%range.cfg.name, max_peers=range.cfg.max_peers, "dropping inbound BGP connection: the peer range has max_peers sessions already");
+                    return;
+                };
+                claim
+            }
         };
-        // Before the collision handling below: a connection that fails here
-        // must not tear down an authenticated session the peer already has.
-        if let Err(error) = authenticate_inbound(&stream, &peer, !unkeyed.contains(&remote_ip)) {
-            tracing::warn!(peer=%peer.address, error=%error, "dropping inbound BGP connection that failed authentication");
-            return;
-        }
+        let SessionClaim {
+            peer,
+            old_task,
+            generation,
+            dynamic,
+        } = claim;
 
         // RFC collision handling deliberately favours the accepted connection.
-        // Cancel the active loop before it can mutate the session state further.
-        let old_task = {
-            let mut peers = self.inner.peers.write().await;
-            peers
-                .get_mut(&peer.address)
-                .and_then(|runtime| runtime.task.take())
-        };
+        // The task it replaces is stopped before the new session starts: an
+        // aborted session skips its own cleanup, so its Adj-RIB-In and session
+        // handle are cleared here, where they cannot leak into the new one.
         if let Some(task) = old_task {
             task.abort();
+            let _ = task.await;
+            self.inner.session_ops.write().await.remove(&peer.address);
+            self.clear_rib(&peer.address).await;
         }
 
         let service = self.clone();
         let key = peer.address.clone();
         let task = tokio::spawn(async move {
-            let result = service.run_session(&peer, stream).await;
+            let error = service
+                .run_session(&peer, stream)
+                .await
+                .err()
+                .map(|error| error.to_string());
             // Record the exit transition before clearing the RIB: `clear_rib`
             // drops the session's local address, and a state change without it
             // cannot be archived.
-            match result {
-                Ok(()) => {
-                    service
-                        .set_peer_state(&peer.address, PeerState::Active, None, None)
-                        .await
-                }
-                Err(error) => {
-                    service
-                        .set_peer_state(
-                            &peer.address,
-                            PeerState::Active,
-                            Some(error.to_string()),
-                            None,
-                        )
-                        .await
-                }
-            }
+            service
+                .set_peer_state(&peer.address, PeerState::Active, error.clone(), None)
+                .await;
             service.clear_rib(&peer.address).await;
-            if !peer.passive {
+            if dynamic {
+                // Nothing would show its `last_error` once it is gone.
+                tracing::info!(peer=%peer.address, error=error.as_deref().unwrap_or("none"), "dynamic peer's session ended; forgetting the peer");
+                service.remove_dynamic_peer(&peer.address, generation).await;
+            } else if !peer.passive {
                 sleep(Duration::from_secs(peer.connect_retry_secs as u64)).await;
                 service.peer_loop(peer).await;
             }
         });
         let mut peers = self.inner.peers.write().await;
         if let Some(runtime) = peers.get_mut(&key) {
-            runtime.task = Some(task);
+            if runtime.generation == generation {
+                runtime.task = Some(task);
+            }
+        }
+    }
+
+    /// Takes over a configured peer for an accepted connection.
+    async fn claim_configured_peer(&self, peer: PeerConfig) -> SessionClaim {
+        let mut peers = self.inner.peers.write().await;
+        let (old_task, generation) = match peers.get_mut(&peer.address) {
+            Some(runtime) => {
+                runtime.generation += 1;
+                (runtime.task.take(), runtime.generation)
+            }
+            None => (None, 0),
+        };
+        SessionClaim {
+            peer,
+            old_task,
+            generation,
+            dynamic: false,
+        }
+    }
+
+    /// Takes over the dynamic peer at `address` for an accepted connection,
+    /// creating it if this is its first session. `None` when the range
+    /// already has `max_peers` peers; a peer that has one can always replace
+    /// its session. One lock covers the count, the insert and the claim, so
+    /// the end of an earlier session cannot remove the peer in between.
+    async fn claim_dynamic_peer(&self, range: &PeerRange, address: String) -> Option<SessionClaim> {
+        let mut peers = self.inner.peers.write().await;
+        if !peers.contains_key(&address) {
+            let in_range = peers
+                .values()
+                .filter(|runtime| runtime.info.range.as_deref() == Some(range.cfg.name.as_str()))
+                .count();
+            if in_range >= range.cfg.max_peers as usize {
+                return None;
+            }
+            let runtime = self.make_dynamic_runtime(range, address.clone());
+            peers.insert(address.clone(), runtime);
+            self.inner
+                .rib_in
+                .write()
+                .await
+                .insert(address.clone(), IpnetTrie::new());
+        }
+        let runtime = peers.get_mut(&address)?;
+        runtime.generation += 1;
+        Some(SessionClaim {
+            peer: runtime.cfg.clone(),
+            old_task: runtime.task.take(),
+            generation: runtime.generation,
+            dynamic: true,
+        })
+    }
+
+    /// Forgets a dynamic peer whose session ended, unless a newer connection
+    /// from the same address has claimed it since (`generation`).
+    async fn remove_dynamic_peer(&self, address: &str, generation: u64) {
+        let mut peers = self.inner.peers.write().await;
+        let current = peers.get(address).is_some_and(|runtime| {
+            runtime.info.range.is_some() && runtime.generation == generation
+        });
+        if current {
+            peers.remove(address);
+            self.inner.rib_in.write().await.remove(address);
         }
     }
 
@@ -1601,14 +1772,19 @@ impl BgpService {
         self.inner.session_local_ips.write().await.remove(peer);
     }
 
+    /// Every peer, in address order: a range can bring many.
     pub async fn peer_list(&self) -> Vec<PeerInfo> {
-        self.inner
+        let mut peers: Vec<PeerInfo> = self
+            .inner
             .peers
             .read()
             .await
             .values()
             .map(|r| r.info.clone())
-            .collect()
+            .collect();
+        peers
+            .sort_by_cached_key(|peer| (peer.address.parse::<IpAddr>().ok(), peer.address.clone()));
+        peers
     }
 
     pub async fn peer_show(&self, peer: &str) -> Option<PeerInfo> {
@@ -1620,18 +1796,31 @@ impl BgpService {
             .map(|r| r.info.clone())
     }
 
+    /// Drops the peer's session. A configured peer starts over; a dynamic
+    /// peer exists for its session only, and goes with it.
     pub async fn peer_reset(&self, peer: &str) -> Result<()> {
-        let (cfg, old_task) = {
+        let (cfg, old_task, dynamic, generation) = {
             let mut peers = self.inner.peers.write().await;
             let runtime = peers
                 .get_mut(peer)
                 .ok_or_else(|| anyhow!("peer {peer} not found"))?;
-            (runtime.cfg.clone(), runtime.task.take())
+            (
+                runtime.cfg.clone(),
+                runtime.task.take(),
+                runtime.info.range.is_some(),
+                runtime.generation,
+            )
         };
         if let Some(task) = old_task {
             task.abort();
+            let _ = task.await;
         }
         self.clear_rib(peer).await;
+        if dynamic {
+            self.inner.session_ops.write().await.remove(peer);
+            self.remove_dynamic_peer(peer, generation).await;
+            return Ok(());
+        }
         let new_task = (!cfg.passive).then(|| self.spawn_active_loop(cfg));
         if let Some(runtime) = self.inner.peers.write().await.get_mut(peer) {
             runtime.task = new_task;
@@ -2341,23 +2530,37 @@ impl std::fmt::Debug for PeerAuth<'_> {
 }
 
 fn peer_auth(peer: &PeerConfig) -> Option<PeerAuth<'_>> {
-    if !peer.tcp_ao_keys.is_empty() {
-        return Some(PeerAuth::TcpAo(&peer.tcp_ao_keys));
-    }
-    peer.password.as_deref().map(PeerAuth::Md5)
+    auth_of(peer.password.as_deref(), &peer.tcp_ao_keys)
 }
 
-/// Probes the kernel only when an enabled peer uses TCP-AO, and returns `None`
-/// when nothing needs the answer. A probe that fails is an error, never "the
-/// kernel has no TCP-AO".
+/// How the peers of a range authenticate, with the range's secrets.
+fn range_auth(range: &PeerRangeConfig) -> Option<PeerAuth<'_>> {
+    auth_of(range.password.as_deref(), &range.tcp_ao_keys)
+}
+
+fn auth_of<'a>(
+    password: Option<&'a str>,
+    tcp_ao_keys: &'a [TcpAoKeyConfig],
+) -> Option<PeerAuth<'a>> {
+    if !tcp_ao_keys.is_empty() {
+        return Some(PeerAuth::TcpAo(tcp_ao_keys));
+    }
+    password.map(PeerAuth::Md5)
+}
+
+/// Probes the kernel only when an enabled peer or range uses TCP-AO, and
+/// returns `None` when nothing needs the answer. A probe that fails is an
+/// error, never "the kernel has no TCP-AO".
 fn probe_kernel_tcp_ao(
     peers: &[PeerConfig],
+    ranges: &[PeerRangeConfig],
     probe: impl FnOnce() -> std::io::Result<bool>,
 ) -> Result<Option<bool>> {
-    if !peers
+    let needs_ao = peers
         .iter()
         .any(|peer| peer.enabled && !peer.tcp_ao_keys.is_empty())
-    {
+        || ranges.iter().any(|range| !range.tcp_ao_keys.is_empty());
+    if !needs_ao {
         return Ok(None);
     }
     Ok(Some(probe().context(
@@ -2365,15 +2568,25 @@ fn probe_kernel_tcp_ao(
     )?))
 }
 
-/// Fails when an enabled peer has TCP-AO keys and the kernel has no TCP-AO
-/// (`supported`). Such a peer can never get a session, which would otherwise
-/// only show as a failing connect on every retry or a listener key the kernel
-/// refused. A disabled peer may keep its keys.
-fn require_tcp_ao_support(peers: &[PeerConfig], supported: bool) -> Result<()> {
-    let needing: Vec<&str> = peers
+/// Fails when an enabled peer or a peer range has TCP-AO keys and the kernel
+/// has no TCP-AO (`supported`). Such a peer can never get a session, which
+/// would otherwise only show as a failing connect on every retry or a
+/// listener key the kernel refused. A disabled peer may keep its keys.
+fn require_tcp_ao_support(
+    peers: &[PeerConfig],
+    ranges: &[PeerRangeConfig],
+    supported: bool,
+) -> Result<()> {
+    let needing: Vec<String> = peers
         .iter()
         .filter(|peer| peer.enabled && !peer.tcp_ao_keys.is_empty())
-        .map(|peer| peer.address.as_str())
+        .map(|peer| peer.address.clone())
+        .chain(
+            ranges
+                .iter()
+                .filter(|range| !range.tcp_ao_keys.is_empty())
+                .map(|range| format!("peer range {}", range.name)),
+        )
         .collect();
     if supported || needing.is_empty() {
         return Ok(());
@@ -2440,16 +2653,34 @@ fn bind_listener_one(address: SocketAddr) -> std::io::Result<TcpSocket> {
 }
 
 /// Per-peer keys for the listening socket: every enabled peer that
-/// authenticates, with the configured address kept for diagnostics. Config
-/// validation has already rejected a peer address that is not a literal IP.
-fn listener_auth_keys(peers: &[PeerConfig]) -> Vec<(String, IpAddr, PeerAuth<'_>)> {
+/// authenticates, keyed for its address alone, with the configured address
+/// kept for diagnostics. Config validation has already rejected a peer address
+/// that is not a literal IP.
+fn listener_auth_keys(peers: &[PeerConfig]) -> Vec<(String, IpNet, PeerAuth<'_>)> {
     peers
         .iter()
         .filter(|peer| peer.enabled)
         .filter_map(|peer| {
             let address = peer_ip(peer)?;
             let auth = peer_auth(peer)?;
-            Some((peer.address.clone(), address, auth))
+            Some((peer.address.clone(), IpNet::from(address), auth))
+        })
+        .collect()
+}
+
+/// Prefix keys for the listening socket: every range that authenticates,
+/// named for diagnostics. A range's key covers its whole prefix; config
+/// validation keeps configured peers out of a range that has one.
+fn range_auth_keys(ranges: &[PeerRange]) -> Vec<(String, IpNet, PeerAuth<'_>)> {
+    ranges
+        .iter()
+        .filter_map(|range| {
+            let auth = range_auth(&range.cfg)?;
+            Some((
+                format!("peer range {}", range.cfg.name),
+                range.network,
+                auth,
+            ))
         })
         .collect()
 }
@@ -2533,6 +2764,21 @@ fn listener_v6_only(fd: i32) -> bool {
     }
 }
 
+/// The ranges a listener bound to `listener` can never accept a peer of,
+/// because it does not take connections of their address family.
+fn unreachable_ranges(
+    listener: SocketAddr,
+    ranges: &[PeerRange],
+    v6_only: bool,
+) -> Vec<&PeerRange> {
+    ranges
+        .iter()
+        .filter(|range| {
+            listener_key_addr(listener, range.network.network(), v6_only).is_none()
+        })
+        .collect()
+}
+
 /// Installs `keys` on the socket of the BGP listener. A TCP-AO key goes on
 /// without `ao_required`, which would also lock out every other peer, and
 /// without current/rnext, which a listener does not have: the kernel already
@@ -2541,46 +2787,56 @@ fn listener_v6_only(fd: i32) -> bool {
 /// peers. Every key of a peer is attempted, so one refused key does not
 /// discard the keys that follow it.
 ///
-/// Returns the peers the listener holds no key for, which the caller has to
-/// refuse because the kernel now accepts their unsigned SYN, and one
-/// `(peer, error)` entry per peer with a key the kernel refused.
+/// Each key covers a prefix: a peer's covers its address alone, a range's
+/// its whole prefix.
+///
+/// Returns the prefixes the listener holds no key for, whose connections the
+/// caller has to refuse because the kernel now accepts their unsigned SYN,
+/// and one `(owner, error)` entry per owner with a key the kernel refused.
 fn install_listener_auth_keys(
     listener: SocketAddr,
     fd: i32,
-    keys: &[(String, IpAddr, PeerAuth<'_>)],
+    keys: &[(String, IpNet, PeerAuth<'_>)],
     v6_only: bool,
-) -> (HashSet<IpAddr>, Vec<(String, String)>) {
+) -> (HashSet<IpNet>, Vec<(String, String)>) {
     let mut unkeyed = HashSet::new();
     let mut failures = Vec::new();
-    for (configured, address, peer_auth) in keys {
-        let Some(remote) = listener_key_addr(listener, *address, v6_only) else {
-            // No connection of this peer's address family reaches the
-            // listener, so there is nothing to key; `start_listener` reports
-            // the passive peers this leaves stranded. Should one arrive
+    for (configured, network, peer_auth) in keys {
+        let Some(remote) = listener_key_addr(listener, network.network(), v6_only) else {
+            // No connection of this address family reaches the listener, so
+            // there is nothing to key; `start_listener` reports the passive
+            // peers and ranges this leaves stranded. Should one arrive
             // anyway, it is refused like any other unkeyed peer.
-            unkeyed.insert(*address);
+            unkeyed.insert(*network);
             continue;
         };
+        // The length counts in the family of the key's address, which keeps
+        // an IPv4 prefix's length when it is keyed v4-mapped.
+        let prefix_len = network.prefix_len();
         match *peer_auth {
             PeerAuth::Md5(password) => {
-                if let Err(error) = auth::set_tcp_md5_signature(fd, &remote, password) {
-                    tracing::error!(peer=%address, error=%error, "failed to install authentication key on the BGP listener; refusing inbound connections from this peer");
-                    unkeyed.insert(*address);
+                if let Err(error) =
+                    auth::set_tcp_md5_prefix_signature(fd, &remote, prefix_len, password)
+                {
+                    tracing::error!(peer=%configured, error=%error, "failed to install authentication key on the BGP listener; refusing its inbound connections");
+                    unkeyed.insert(*network);
                     failures.push((configured.clone(), error.to_string()));
                 }
             }
             PeerAuth::TcpAo(ao_keys) => {
                 let mut errors = Vec::new();
                 for key in ao_keys {
-                    if let Err(error) = auth::add_tcp_ao_key(fd, &remote, key, false) {
-                        tracing::error!(peer=%address, send_id=key.send_id, error=%error, "failed to install TCP-AO key on the BGP listener");
+                    if let Err(error) =
+                        auth::add_tcp_ao_prefix_key(fd, &remote, prefix_len, key, false)
+                    {
+                        tracing::error!(peer=%configured, send_id=key.send_id, error=%error, "failed to install TCP-AO key on the BGP listener");
                         errors.push(format!("send_id {}: {error}", key.send_id));
                     }
                 }
                 // With any key in place the kernel drops an unsigned SYN, and
                 // `authenticate_inbound` checks the accepted connection.
                 if errors.len() == ao_keys.len() {
-                    unkeyed.insert(*address);
+                    unkeyed.insert(*network);
                 }
                 if !errors.is_empty() {
                     failures.push((configured.clone(), errors.join("; ")));
@@ -2600,8 +2856,9 @@ fn peer_address_matches(configured: &str, remote: IpAddr) -> bool {
         .is_ok_and(|address| address.to_canonical() == remote.to_canonical())
 }
 
-/// Asserts that an accepted connection carries `peer`'s authentication.
-/// `listener_keyed` is whether the listening socket took the peer's key.
+/// Asserts that an accepted connection from `peer` carries `peer_auth`, the
+/// authentication of its configured peer or its range. `listener_keyed` is
+/// whether the listening socket took that key.
 ///
 /// For TCP-MD5 that key is the whole guarantee: it makes the kernel drop an
 /// unsigned or wrongly signed SYN and hand the key on to the accepted socket,
@@ -2609,8 +2866,13 @@ fn peer_address_matches(configured: &str, remote: IpAddr) -> bool {
 /// cannot be read back, and setting it again succeeds on a connection that
 /// was never signed. For TCP-AO the accepted socket can be asked, and the
 /// docs leave verifying its keys to userspace.
-fn authenticate_inbound(stream: &TcpStream, peer: &PeerConfig, listener_keyed: bool) -> Result<()> {
-    let Some(peer_auth) = peer_auth(peer) else {
+fn authenticate_inbound(
+    stream: &TcpStream,
+    peer: &str,
+    peer_auth: Option<PeerAuth<'_>>,
+    listener_keyed: bool,
+) -> Result<()> {
+    let Some(peer_auth) = peer_auth else {
         return Ok(());
     };
     if !listener_keyed {
@@ -2625,7 +2887,7 @@ fn authenticate_inbound(stream: &TcpStream, peer: &PeerConfig, listener_keyed: b
             };
             if let Some(key) = overridden_current_key(keys, &status) {
                 tracing::warn!(
-                    peer=%peer.address,
+                    peer=%peer,
                     configured_send_id=key.send_id,
                     send_id=status.current_key,
                     recv_id=status.rnext_key,
@@ -2871,23 +3133,23 @@ mod tests {
             vec![
                 (
                     "192.0.2.1".to_string(),
-                    "192.0.2.1".parse::<IpAddr>().unwrap(),
+                    "192.0.2.1/32".parse::<IpNet>().unwrap(),
                     PeerAuth::Md5("first")
                 ),
                 (
                     "2001:db8::1".to_string(),
-                    "2001:db8::1".parse::<IpAddr>().unwrap(),
+                    "2001:db8::1/128".parse::<IpNet>().unwrap(),
                     PeerAuth::Md5("v6-peer")
                 ),
                 (
                     "192.0.2.4".to_string(),
-                    "192.0.2.4".parse::<IpAddr>().unwrap(),
+                    "192.0.2.4/32".parse::<IpNet>().unwrap(),
                     PeerAuth::TcpAo(&ao_keys)
                 ),
                 // An IPv4 peer spelled v4-mapped is keyed as the IPv4 peer it is.
                 (
                     "::ffff:192.0.2.6".to_string(),
-                    "192.0.2.6".parse::<IpAddr>().unwrap(),
+                    "192.0.2.6/32".parse::<IpNet>().unwrap(),
                     PeerAuth::Md5("v4-mapped")
                 ),
             ]
@@ -2993,7 +3255,7 @@ mod tests {
 
         let mut called = false;
         assert_eq!(
-            probe_kernel_tcp_ao(&[md5_peer("192.0.2.1", true, Some("md5"))], || {
+            probe_kernel_tcp_ao(&[md5_peer("192.0.2.1", true, Some("md5"))], &[], || {
                 called = true;
                 Ok(true)
             })
@@ -3004,7 +3266,7 @@ mod tests {
 
         let mut called = false;
         assert_eq!(
-            probe_kernel_tcp_ao(&[ao_peer("192.0.2.2", false)], || {
+            probe_kernel_tcp_ao(&[ao_peer("192.0.2.2", false)], &[], || {
                 called = true;
                 Ok(true)
             })
@@ -3015,7 +3277,7 @@ mod tests {
 
         let mut called = false;
         assert_eq!(
-            probe_kernel_tcp_ao(&[ao_peer("192.0.2.3", true)], || {
+            probe_kernel_tcp_ao(&[ao_peer("192.0.2.3", true)], &[], || {
                 called = true;
                 Ok(true)
             })
@@ -3024,7 +3286,7 @@ mod tests {
         );
         assert!(called);
 
-        let error = probe_kernel_tcp_ao(&[ao_peer("192.0.2.4", true)], || {
+        let error = probe_kernel_tcp_ao(&[ao_peer("192.0.2.4", true)], &[], || {
             Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
         })
         .unwrap_err();
@@ -3126,8 +3388,8 @@ mod tests {
         assert_eq!(
             unkeyed,
             HashSet::from([
-                "192.0.2.1".parse::<IpAddr>().unwrap(),
-                "2001:db8::1".parse::<IpAddr>().unwrap(),
+                "192.0.2.1/32".parse::<IpNet>().unwrap(),
+                "2001:db8::1/128".parse::<IpNet>().unwrap(),
             ])
         );
         let failed: Vec<&str> = failures.iter().map(|(peer, _)| peer.as_str()).collect();
@@ -3154,7 +3416,7 @@ mod tests {
                 install_listener_auth_keys(bound, socket.as_raw_fd(), &keys, false);
             assert_eq!(
                 unkeyed,
-                HashSet::from(["2001:db8::1".parse::<IpAddr>().unwrap()])
+                HashSet::from(["2001:db8::1/128".parse::<IpNet>().unwrap()])
             );
             // Not a refused key: `start_listener` reports a stranded passive
             // peer, and an active one is not affected.
@@ -3340,9 +3602,9 @@ mod tests {
             ao_peer("192.0.2.3", false),
             ao_peer("2001:db8::4", true),
         ];
-        require_tcp_ao_support(&peers, true).expect("the kernel has TCP-AO");
+        require_tcp_ao_support(&peers, &[], true).expect("the kernel has TCP-AO");
 
-        let error = require_tcp_ao_support(&peers, false)
+        let error = require_tcp_ao_support(&peers, &[], false)
             .expect_err("an enabled TCP-AO peer cannot run without TCP-AO")
             .to_string();
         assert!(error.contains("192.0.2.2, 2001:db8::4"), "{error}");
@@ -3351,8 +3613,119 @@ mod tests {
         assert!(!error.contains("192.0.2.3"), "{error}");
 
         // TCP-MD5 peers and disabled TCP-AO peers do not need it.
-        require_tcp_ao_support(&peers[..1], false).unwrap();
-        require_tcp_ao_support(&peers[2..3], false).unwrap();
+        require_tcp_ao_support(&peers[..1], &[], false).unwrap();
+        require_tcp_ao_support(&peers[2..3], &[], false).unwrap();
+    }
+
+    fn test_range(name: &str, prefix: &str, password: Option<&str>) -> PeerRange {
+        let cfg = PeerRangeConfig {
+            name: name.to_string(),
+            prefix: prefix.to_string(),
+            remote_as: 65_002,
+            local_as: None,
+            max_peers: 10,
+            hold_time_secs: 90,
+            route_refresh: true,
+            password: password.map(str::to_string),
+            tcp_ao_keys: vec![],
+        };
+        PeerRange {
+            network: cfg.network().unwrap(),
+            cfg,
+        }
+    }
+
+    #[test]
+    fn listener_keys_cover_the_ranges_that_authenticate() {
+        let ranges = [
+            test_range("v4", "192.0.2.0/24", Some("v4-secret")),
+            test_range("open", "198.51.100.0/24", None),
+            test_range("v6", "2001:db8:100::/64", Some("v6-secret")),
+        ];
+        assert_eq!(
+            range_auth_keys(&ranges),
+            vec![
+                (
+                    "peer range v4".to_string(),
+                    "192.0.2.0/24".parse::<IpNet>().unwrap(),
+                    PeerAuth::Md5("v4-secret")
+                ),
+                (
+                    "peer range v6".to_string(),
+                    "2001:db8:100::/64".parse::<IpNet>().unwrap(),
+                    PeerAuth::Md5("v6-secret")
+                ),
+            ]
+        );
+
+        // A range whose key did not make it is refused as a whole.
+        let listener: SocketAddr = "[::]:179".parse().unwrap();
+        let (unkeyed, failures) =
+            install_listener_auth_keys(listener, -1, &range_auth_keys(&ranges), false);
+        assert_eq!(
+            unkeyed,
+            HashSet::from([
+                "192.0.2.0/24".parse::<IpNet>().unwrap(),
+                "2001:db8:100::/64".parse::<IpNet>().unwrap(),
+            ])
+        );
+        let failed: Vec<&str> = failures.iter().map(|(owner, _)| owner.as_str()).collect();
+        assert_eq!(failed, ["peer range v4", "peer range v6"]);
+
+        #[cfg(target_os = "linux")]
+        {
+            let socket = TcpSocket::new_v6().unwrap();
+            socket.bind("[::]:0".parse().unwrap()).unwrap();
+            let bound = socket.local_addr().unwrap();
+            let (unkeyed, failures) = install_listener_auth_keys(
+                bound,
+                socket.as_raw_fd(),
+                &range_auth_keys(&ranges),
+                false,
+            );
+            assert!(
+                unkeyed.is_empty() && failures.is_empty(),
+                "a dual-stack listener keys both ranges: {failures:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ranges_out_of_the_listeners_reach_are_reported() {
+        let ranges = [
+            test_range("v4", "192.0.2.0/24", None),
+            test_range("v6", "2001:db8:100::/64", Some("v6-secret")),
+        ];
+        let unreachable = |listener: &str, v6_only: bool| -> Vec<&str> {
+            unreachable_ranges(listener.parse().unwrap(), &ranges, v6_only)
+                .into_iter()
+                .map(|range| range.cfg.name.as_str())
+                .collect()
+        };
+        assert_eq!(unreachable("0.0.0.0:179", false), ["v6"]);
+        assert_eq!(unreachable("[2001:db8::9]:179", false), ["v4"]);
+        assert!(unreachable("[::]:179", false).is_empty());
+        // `net.ipv6.bindv6only=1` turns the wildcard listener IPv6-only, which
+        // strands an IPv4 range just as it strands an IPv4 passive peer.
+        assert_eq!(unreachable("[::]:179", true), ["v4"]);
+    }
+
+    #[test]
+    fn tcp_ao_ranges_need_a_kernel_with_tcp_ao() {
+        let mut range = test_range("operator-x", "2001:db8:100::/64", None).cfg;
+        require_tcp_ao_support(&[], &[range.clone()], false).expect("no TCP-AO keys");
+        range.tcp_ao_keys = vec![TcpAoKeyConfig {
+            send_id: 1,
+            recv_id: 2,
+            algorithm: crate::config::TcpAoAlgorithm::HmacSha1_96,
+            secret: "ao-secret".to_string(),
+            current: false,
+        }];
+        require_tcp_ao_support(&[], &[range.clone()], true).expect("the kernel has TCP-AO");
+        let error = require_tcp_ao_support(&[], &[range], false)
+            .expect_err("a TCP-AO range cannot run without TCP-AO")
+            .to_string();
+        assert!(error.contains("peer range operator-x"), "{error}");
     }
 
     /// `FoclConfig::load` is not the only way to a config: one built in code

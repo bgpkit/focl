@@ -2,6 +2,29 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+### New features
+
+* **Dynamic peers** - a `[[peer_ranges]]` entry (`name`, `prefix`, `remote_as`, optional `local_as`, `max_peers` defaulting to 100, `hold_time_secs`, `route_refresh`, and a `password` or `tcp_ao_keys`) makes focld accept a BGP session from any address inside the prefix, like BIRD's `neighbor range` or FRR's `bgp listen range`.
+  * The connecting address becomes a passive peer of the range for as long as its session lasts. `focl peer list` and `focl peer show` report its `range`, its updates and state changes are archived like any other peer's, and the peer and its Adj-RIB-In are forgotten when the session ends.
+  * A configured peer inside a range is matched as itself.
+  * A connection beyond `max_peers` is dropped with a log line. A peer that has a session can always replace it.
+  * A range's TCP-MD5 or TCP-AO key goes on the listening socket as a prefix key (`TCP_MD5SIG_EXT` with a prefix length, or the TCP-AO key's prefix), so the kernel verifies every address in it.
+  * Config validation rejects:
+    * a prefix that is not a network address, or is v4-mapped
+    * overlapping ranges
+    * a configured peer inside a range that authenticates, whose connections the range's key would cover
+    * ranges without `listen = true`
+    * more peers in all than a TABLE_DUMP_V2 snapshot can number
+  * Ranges change on restart only.
+  * `scripts/interop/run_bird_ranges.sh` checks ranges against BIRD: IPv4 and IPv6 ranges on a dual-stack listener, `max_peers`, and TCP-MD5 and TCP-AO prefix keys.
+
+### Bug fixes
+
+* **A replaced session leaves nothing behind** - when an accepted connection replaces a peer's running session, focld now waits for the old session to stop and then clears its Adj-RIB-In and runtime-change handle. Before, the aborted session skipped its own cleanup, and its routes carried over into the new session.
+* **`focl peer list` order** - peers are listed in address order instead of in hash map order.
+
 ## v0.2.0 - 2026-11-25
 
 ### New features
