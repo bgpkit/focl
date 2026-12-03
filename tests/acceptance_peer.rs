@@ -1,3 +1,8 @@
+// The loopback-range tests bind 127.0.0.2+ as the peer source address, which
+// needs the Linux-style loopback /8; on other hosts those tests and their
+// helpers are compiled out, which leaves this crate with unused items.
+#![cfg_attr(not(target_os = "linux"), allow(unused_imports, dead_code))]
+
 use std::io::{Cursor, Read};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdTcpListener};
 use std::sync::Arc;
@@ -458,6 +463,7 @@ async fn session_end_archives_the_established_to_active_transition() -> Result<(
 /// removed; otherwise a station keeps the peer's last table live and the
 /// archive never records that the session went away.
 #[tokio::test]
+#[cfg(target_os = "linux")]
 async fn resetting_a_dynamic_peer_archives_its_session_end() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let port = StdTcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
@@ -905,6 +911,7 @@ fn assert_peer_side_tcp_ao(stream: &TcpStream) -> Result<()> {
 /// Whether focld sends its OPEN on a connection from `socket`: false when
 /// the connect or the OPEN does not arrive in time. The kernel silently drops
 /// a SYN that fails authentication, so a refused peer just times out.
+#[cfg(target_os = "linux")]
 async fn receives_open(socket: TcpSocket, remote: SocketAddr) -> bool {
     let Ok(Ok(mut stream)) = timeout(Duration::from_secs(2), socket.connect(remote)).await else {
         return false;
@@ -1765,6 +1772,7 @@ async fn read_message(stream: &mut TcpStream) -> Result<BgpMessage> {
 /// A `[[peer_ranges]]` entry named `loopback` for the peer AS of these
 /// tests. Peer-side sockets bind to other addresses of the loopback /8 to
 /// connect from inside or outside it.
+#[cfg(target_os = "linux")]
 fn test_range(prefix: &str, max_peers: u32) -> PeerRangeConfig {
     PeerRangeConfig {
         name: "loopback".to_string(),
@@ -1781,6 +1789,7 @@ fn test_range(prefix: &str, max_peers: u32) -> PeerRangeConfig {
 
 /// Starts focld on 127.0.0.1:`port` with `peers` configured and `range`
 /// taking dynamic peers.
+#[cfg(target_os = "linux")]
 async fn start_range_service(
     temp: &tempfile::TempDir,
     port: u16,
@@ -1811,6 +1820,7 @@ async fn start_range_service(
 }
 
 /// A peer-side socket that connects from `source`.
+#[cfg(target_os = "linux")]
 fn socket_from(source: [u8; 4]) -> Result<TcpSocket> {
     let socket = TcpSocket::new_v4()?;
     socket.bind(SocketAddr::from((source, 0)))?;
@@ -1832,6 +1842,7 @@ async fn open_session(stream: &mut TcpStream) -> Result<()> {
 
 /// Connects from `source` to focld on 127.0.0.1:`port` and establishes a
 /// session.
+#[cfg(target_os = "linux")]
 async fn establish_session_from(source: [u8; 4], port: u16) -> Result<TcpStream> {
     let listener = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = timeout(
@@ -1863,6 +1874,7 @@ where
 /// for as long as its session lasts. A configured peer inside the range is
 /// still matched as itself.
 #[tokio::test]
+#[cfg(target_os = "linux")]
 async fn range_peers_get_a_session_and_are_forgotten_when_it_ends() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let port = StdTcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
@@ -1927,6 +1939,7 @@ async fn range_peers_get_a_session_and_are_forgotten_when_it_ends() -> Result<()
 /// session can still replace it, and the replacement starts from an empty
 /// Adj-RIB-In.
 #[tokio::test]
+#[cfg(target_os = "linux")]
 async fn a_full_range_refuses_new_peers_but_not_a_reconnect() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let port = StdTcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
@@ -1979,6 +1992,7 @@ async fn a_full_range_refuses_new_peers_but_not_a_reconnect() -> Result<()> {
 /// range out by opening `max_peers` silent connections. The handshake deadline
 /// is the peer's hold time, so this test uses the minimum (3 s).
 #[tokio::test]
+#[cfg(target_os = "linux")]
 async fn a_silent_connection_is_dropped_at_the_handshake_deadline() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let port = StdTcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
@@ -2061,6 +2075,7 @@ fn open_session_sockets(port: u16) -> usize {
 /// The handshake deadline covers the KEEPALIVE too: a peer that sends OPEN and
 /// then stalls must not keep its slot either.
 #[tokio::test]
+#[cfg(target_os = "linux")]
 async fn a_stalled_keepalive_is_dropped_at_the_handshake_deadline() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let port = StdTcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
@@ -2096,6 +2111,7 @@ async fn a_stalled_keepalive_is_dropped_at_the_handshake_deadline() -> Result<()
 }
 
 #[tokio::test]
+#[cfg(target_os = "linux")]
 async fn connections_from_outside_every_range_are_refused() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let port = StdTcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
