@@ -614,6 +614,19 @@ async fn resetting_a_configured_peer_archives_its_session_end() -> Result<()> {
     let before = archive.status().await?.updates_record_count;
 
     bgp.peer_reset("127.0.0.1").await?;
+    // The aborted session's handle is gone: a runtime mutation must not list
+    // the reset peer as a target it can no longer reach.
+    let dry_run = bgp
+        .prefix_add("203.0.113.0/24".parse()?, None, true)
+        .await?;
+    assert!(
+        !dry_run
+            .peers_notified
+            .iter()
+            .any(|peer| peer == "127.0.0.1"),
+        "the reset peer is still a session target: {:?}",
+        dry_run.peers_notified
+    );
     timeout(Duration::from_secs(5), async {
         loop {
             if archive.status().await?.updates_record_count > before {
@@ -627,7 +640,7 @@ async fn resetting_a_configured_peer_archives_its_session_end() -> Result<()> {
     drop(stream);
 
     archive.rollover(ArchiveStream::Updates).await?;
-    let mut ended = false;
+    let mut exits = 0;
     for entry in walkdir::WalkDir::new(&archive_root) {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_string();
@@ -641,17 +654,17 @@ async fn resetting_a_configured_peer_archives_its_session_end() -> Result<()> {
             let record = parse_mrt_record(&mut cursor)?;
             if let MrtMessage::Bgp4Mp(Bgp4MpEnum::StateChange(state)) = record.message {
                 if state.old_state == BgpState::Established
-                    && state.new_state != BgpState::Established
+                    && state.new_state == BgpState::Idle
                     && state.peer_ip == IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))
                 {
-                    ended = true;
+                    exits += 1;
                 }
             }
         }
     }
-    assert!(
-        ended,
-        "the configured peer's exit from Established was not archived after a reset"
+    assert_eq!(
+        exits, 1,
+        "a reset has to archive exactly one Established -> Idle transition"
     );
     Ok(())
 }

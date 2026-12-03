@@ -540,6 +540,12 @@ struct BgpServiceInner {
     /// concurrent control clients cannot enqueue a withdrawal before the
     /// announcement it reverses.
     prefix_ops: Mutex<()>,
+    /// Serializes the claim/teardown/install sequence of an inbound session
+    /// with `peer reset`. Both take a peer over; interleaving them can skip a
+    /// teardown or let a losing reset clear the winning session's state and
+    /// RIB. Never taken by a session or by `peer_loop`, so awaiting the task
+    /// being replaced stays deadlock-free.
+    transition_ops: Mutex<()>,
     /// Established sessions that accept runtime route changes, keyed by peer address.
     session_ops: RwLock<HashMap<String, SessionHandle>>,
     peers: RwLock<HashMap<String, PeerRuntime>>,
@@ -622,6 +628,7 @@ impl BgpService {
             router_id,
             prefix_state: RwLock::new(PrefixState::new(prefixes)),
             prefix_ops: Mutex::new(()),
+            transition_ops: Mutex::new(()),
             session_ops: RwLock::new(HashMap::new()),
             peers: RwLock::new(HashMap::new()),
             ranges,
@@ -860,6 +867,11 @@ impl BgpService {
         // Authentication comes before the collision handling below: a
         // connection that fails it must not tear down an authenticated
         // session the peer already has.
+        //
+        // One take-over at a time: `peer reset` runs the same
+        // abort-clean-install sequence, and interleaving them can skip a
+        // teardown or leave a losing reset to clear the winning session.
+        let _transition = self.inner.transition_ops.lock().await;
         let claim = match configured {
             Some(peer) => {
                 let keyed = !unkeyed.contains(&IpNet::from(remote_ip));
@@ -1821,14 +1833,19 @@ impl BgpService {
     /// Drops the peer's session. A configured peer starts over; a dynamic
     /// peer exists for its session only, and goes with it.
     pub async fn peer_reset(&self, peer: &str) -> Result<()> {
+        // Hold the transition lock across the whole take-over: an inbound
+        // connection from this address must not claim the peer between the
+        // abort and the cleanup, or the replacement could start with the
+        // previous session's state and Adj-RIB-In.
+        let _transition = self.inner.transition_ops.lock().await;
         let (cfg, old_task, dynamic, generation) = {
             let mut peers = self.inner.peers.write().await;
             let runtime = peers
                 .get_mut(peer)
                 .ok_or_else(|| anyhow!("peer {peer} not found"))?;
-            // Take the newest claim: an inbound connection that arrives while
-            // the old task is stopping takes a higher generation, and the
-            // checks below then leave that session alone.
+            // The aborted session cannot report its own end, and a later claim
+            // takes a higher generation, so a stale report cannot remove a
+            // peer a new session holds.
             runtime.generation += 1;
             (
                 runtime.cfg.clone(),
@@ -1840,10 +1857,6 @@ impl BgpService {
         if let Some(task) = old_task {
             task.abort();
             let _ = task.await;
-        }
-        // A newer claim may own the peer by now; then this reset is done.
-        if !self.peer_generation_is(peer, generation).await {
-            return Ok(());
         }
         if dynamic {
             // The peer is forgotten below, so this is the last chance to record
@@ -1858,32 +1871,20 @@ impl BgpService {
             return Ok(());
         }
         // The session is gone, and a configured peer starts over: record the
-        // end before the new loop reports its first state.
+        // end before the new loop reports its first state, and drop the
+        // aborted session's handle so a runtime prefix mutation does not list
+        // a peer that can no longer take it.
         self.set_peer_state(peer, PeerState::Idle, None, None).await;
         self.clear_rib(peer).await;
-        let new_task = (!cfg.passive).then(|| self.spawn_active_loop(cfg));
+        self.inner.session_ops.write().await.remove(peer);
+        // Spawn under the peers lock, as `start_peers` does: the loop's first
+        // state write then waits for the registration, and a peer that is gone
+        // simply starts no loop.
         let mut peers = self.inner.peers.write().await;
-        match peers.get_mut(peer) {
-            Some(runtime) if runtime.generation == generation => runtime.task = new_task,
-            _ => {
-                // A newer claim took the peer while this reset ran; the loop
-                // started above must not outlive it.
-                if let Some(task) = new_task {
-                    task.abort();
-                }
-            }
+        if let Some(runtime) = peers.get_mut(peer) {
+            runtime.task = (!cfg.passive).then(|| self.spawn_active_loop(cfg));
         }
         Ok(())
-    }
-
-    /// Whether `peer` still holds the claim `generation`.
-    async fn peer_generation_is(&self, peer: &str, generation: u64) -> bool {
-        self.inner
-            .peers
-            .read()
-            .await
-            .get(peer)
-            .is_some_and(|runtime| runtime.generation == generation)
     }
 
     /// Effective originated prefix set with provenance and status.
