@@ -940,9 +940,14 @@ impl BgpService {
             }
         });
         let mut peers = self.inner.peers.write().await;
-        if let Some(runtime) = peers.get_mut(&key) {
-            if runtime.generation == generation {
-                runtime.task = Some(task);
+        match peers.get_mut(&key) {
+            Some(runtime) if runtime.generation == generation => runtime.task = Some(task),
+            _ => {
+                // `peer reset` took the peer, or a newer connection claimed it,
+                // while this session was being spawned. Nothing would ever
+                // abort it, so it would run uncounted by `max_peers` and
+                // unremovable through the control socket.
+                task.abort();
             }
         }
     }
