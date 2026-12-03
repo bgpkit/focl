@@ -160,7 +160,7 @@ MemoryMax=28G
 docker run -d --name focld -p 198.51.100.10:1790:1790 -p 198.51.100.10:179:179 \
   -v $PWD/focl.toml:/etc/focl/focl.toml:ro \
   -v /data/mrt:/data/mrt \
-  ghcr.io/bgpkit/focld:v0.2.0
+  ghcr.io/bgpkit/focld:v0.3.0
 ```
 
 ## Sizing (anchored estimates, verify in Phase 1)
