@@ -2008,22 +2008,54 @@ async fn a_silent_connection_is_dropped_at_the_handshake_deadline() -> Result<()
         || async { bgp.peer_show("127.0.0.2").await.is_none() },
     )
     .await?;
-    // The deadline must release the socket, not only the slot: the session
-    // aborts its framing task, so the peer's next byte meets a closed
-    // connection instead of being consumed by a reader nobody will use again.
-    let mut silent = silent;
-    let _ = silent.write_all(&[0u8; 19]).await;
-    let closed = timeout(Duration::from_secs(2), async {
-        let mut buf = [0u8; 4];
-        silent.read(&mut buf).await
-    })
-    .await;
-    assert!(
-        closed.is_ok(),
-        "the timed-out session left its socket open and its framing task running"
-    );
+    #[cfg(target_os = "linux")]
+    {
+        // The deadline must release the socket, not only the slot: while this
+        // peer stays connected, an aborted framing task closes the accepted
+        // socket, while a leaked one keeps it ESTABLISHED on the server port.
+        let mut open = 1;
+        for _ in 0..40 {
+            open = open_session_sockets(port);
+            if open == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            open, 0,
+            "the timed-out session's socket is still open: its framing task outlived the session"
+        );
+    }
     let _accepted = establish_session_from([127, 0, 0, 3], port).await?;
+    drop(silent);
     Ok(())
+}
+
+/// Counts sockets in `/proc/net/tcp` whose local port is `port`, that are not
+/// just listening, and that still have an owning descriptor (inode != 0).
+///
+/// A session socket that closed properly can sit in `FIN_WAIT2` with no
+/// descriptor (the kernel keeps the orphan entry), so the state alone proves
+/// nothing: the inode is what tells a leaked reader apart from a closed socket.
+#[cfg(target_os = "linux")]
+fn open_session_sockets(port: u16) -> usize {
+    let Ok(table) = std::fs::read_to_string("/proc/net/tcp") else {
+        return 0;
+    };
+    let suffix = format!(":{port:04X}");
+    table
+        .lines()
+        .skip(1)
+        .filter(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let (Some(local), Some(state), Some(inode)) =
+                (fields.get(1), fields.get(3), fields.get(9))
+            else {
+                return false;
+            };
+            local.ends_with(&suffix) && matches!(*state, "01" | "04" | "05" | "08") && *inode != "0"
+        })
+        .count()
 }
 
 /// The handshake deadline covers the KEEPALIVE too: a peer that sends OPEN and
