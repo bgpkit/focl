@@ -487,8 +487,7 @@ mod tests {
             "a v4-mapped key counts its prefix in IPv4 bits"
         );
 
-        if !tcp_ao_supported() {
-            eprintln!("skipping the TCP-AO part: kernel has no TCP-AO");
+        if !tcp_ao_or_skip("listener_takes_prefix_keys") {
             return;
         }
         let v4_mapped =

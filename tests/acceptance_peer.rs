@@ -453,6 +453,100 @@ async fn session_end_archives_the_established_to_active_transition() -> Result<(
     Ok(())
 }
 
+/// `peer reset` on a dynamic peer ends its session *and* forgets the peer, so
+/// the exit transition has to be archived and reported before the peer is
+/// removed; otherwise a station keeps the peer's last table live and the
+/// archive never records that the session went away.
+#[tokio::test]
+async fn resetting_a_dynamic_peer_archives_its_session_end() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let port = StdTcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    let archive_root = temp.path().join("archive");
+    let cfg = FoclConfig {
+        global: GlobalConfig {
+            asn: FOCL_AS,
+            router_id: "192.0.2.1".to_string(),
+            listen: true,
+            listen_addr: format!("127.0.0.1:{port}"),
+            control_socket: temp.path().join("focld.sock"),
+            log_level: "warn".to_string(),
+        },
+        peers: vec![],
+        peer_ranges: vec![test_range("127.0.0.0/24", 4)],
+        prefixes: vec![],
+        archive: ArchiveConfig {
+            enabled: true,
+            root: archive_root.clone(),
+            tmp_root: archive_root.join(".tmp"),
+            ..ArchiveConfig::default()
+        },
+        bmp: BmpConfig::default(),
+    };
+    let archive = ArchiveService::new(cfg.archive.clone(), Ipv4Addr::new(192, 0, 2, 1)).await?;
+    let bgp =
+        BgpService::new_with_archive(&cfg, archive.event_sender(), Some(Arc::clone(&archive)))
+            .await?;
+
+    let stream = establish_session_from([127, 0, 0, 2], port).await?;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if archive.status().await?.updates_record_count >= 3 {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .context("the establishment state changes should be archived")??;
+    let before = archive.status().await?.updates_record_count;
+
+    bgp.peer_reset("127.0.0.2").await?;
+    assert!(
+        bgp.peer_show("127.0.0.2").await.is_none(),
+        "a reset dynamic peer has to be forgotten"
+    );
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if archive.status().await?.updates_record_count > before {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .context("resetting the peer should archive its session end")??;
+    drop(stream);
+
+    archive.rollover(ArchiveStream::Updates).await?;
+    let mut found = false;
+    for entry in walkdir::WalkDir::new(&archive_root) {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !entry.file_type().is_file() || !name.ends_with(".gz") {
+            continue;
+        }
+        let mut decoded = Vec::new();
+        GzDecoder::new(std::fs::File::open(entry.path())?).read_to_end(&mut decoded)?;
+        let mut cursor = Cursor::new(decoded);
+        while (cursor.position() as usize) < cursor.get_ref().len() {
+            let record = parse_mrt_record(&mut cursor)?;
+            if let MrtMessage::Bgp4Mp(Bgp4MpEnum::StateChange(state)) = record.message {
+                if state.old_state == BgpState::Established
+                    && state.new_state == BgpState::Active
+                    && state.peer_ip == IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))
+                {
+                    found = true;
+                }
+            }
+        }
+    }
+    assert!(
+        found,
+        "the dynamic peer's Established -> Active transition was not archived"
+    );
+    Ok(())
+}
+
 /// Builds a service with one passive peer and the given configured prefixes.
 async fn service_with_prefixes(
     temp: &tempfile::TempDir,
@@ -1914,8 +2008,58 @@ async fn a_silent_connection_is_dropped_at_the_handshake_deadline() -> Result<()
         || async { bgp.peer_show("127.0.0.2").await.is_none() },
     )
     .await?;
+    // The deadline must release the socket, not only the slot: the session
+    // aborts its framing task, so the peer's next byte meets a closed
+    // connection instead of being consumed by a reader nobody will use again.
+    let mut silent = silent;
+    let _ = silent.write_all(&[0u8; 19]).await;
+    let closed = timeout(Duration::from_secs(2), async {
+        let mut buf = [0u8; 4];
+        silent.read(&mut buf).await
+    })
+    .await;
+    assert!(
+        closed.is_ok(),
+        "the timed-out session left its socket open and its framing task running"
+    );
     let _accepted = establish_session_from([127, 0, 0, 3], port).await?;
-    drop(silent);
+    Ok(())
+}
+
+/// The handshake deadline covers the KEEPALIVE too: a peer that sends OPEN and
+/// then stalls must not keep its slot either.
+#[tokio::test]
+async fn a_stalled_keepalive_is_dropped_at_the_handshake_deadline() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let port = StdTcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    let listener = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut range = test_range("127.0.0.0/24", 1);
+    range.hold_time_secs = 3;
+    let bgp = start_range_service(&temp, port, vec![], range).await?;
+
+    let mut stalled = timeout(
+        Duration::from_secs(5),
+        socket_from([127, 0, 0, 2])?.connect(listener),
+    )
+    .await
+    .context("connect timed out")??;
+    assert!(matches!(
+        read_message(&mut stalled).await?,
+        BgpMessage::Open(_)
+    ));
+    write_message(&mut stalled, &peer_open()).await?;
+    // focld answers with its own KEEPALIVE; ours never comes.
+    assert!(matches!(
+        read_message(&mut stalled).await?,
+        BgpMessage::KeepAlive
+    ));
+
+    eventually(
+        "the stalled peer is dropped at the handshake deadline",
+        || async { bgp.peer_show("127.0.0.2").await.is_none() },
+    )
+    .await?;
+    let _accepted = establish_session_from([127, 0, 0, 3], port).await?;
     Ok(())
 }
 
@@ -1971,10 +2115,10 @@ async fn range_with_md5_takes_signed_peers_only() -> Result<()> {
 
 /// A range's TCP-AO keys cover its whole prefix, and the accepted connection
 /// is verified to be TCP-AO protected.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn range_with_tcp_ao_takes_signed_peers_only() -> Result<()> {
-    if !tcp_ao_supported() {
-        eprintln!("skipping: kernel has no TCP-AO");
+    if !tcp_ao_or_skip("range_with_tcp_ao_takes_signed_peers_only") {
         return Ok(());
     }
     let temp = tempfile::tempdir()?;

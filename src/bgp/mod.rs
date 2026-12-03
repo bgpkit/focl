@@ -668,11 +668,13 @@ impl BgpService {
 
     fn make_runtime(&self, peer_cfg: PeerConfig) -> PeerRuntime {
         let info = self.peer_info(&peer_cfg, peer_auth(&peer_cfg), None);
-        let task = (!peer_cfg.passive).then(|| self.spawn_active_loop(peer_cfg.clone()));
+        // The task is started by the caller: `start_peers` spawns it under the
+        // peers lock, and `peer_reset` replaces it. Spawning here as well would
+        // run two loops for one active peer and detach the first handle.
         PeerRuntime {
             info,
             cfg: peer_cfg,
-            task,
+            task: None,
             remote_bgp_id: None,
             generation: 0,
         }
@@ -747,11 +749,19 @@ impl BgpService {
             install_listener_auth_keys(local_addr, socket.as_raw_fd(), &listener_keys, v6_only);
         // Record a key that never reached the socket, and a passive peer that
         // can never connect, where `focl peer show` reads it instead of
-        // leaving it to the startup log.
-        for (address, error) in failures {
-            self.set_peer_listener_key_error(&address, error.clone())
+        // leaving it to the startup log. A range has no peer entry to carry
+        // either: its key failure was logged by the install, and it is refused
+        // per connection.
+        for (owner, error) in failures {
+            // Only a configured peer has a runtime entry to record the failure
+            // on; a range's owner names no peer, and its connections are
+            // refused until the kernel takes the key.
+            if !self.inner.peers.read().await.contains_key(&owner) {
+                continue;
+            }
+            self.set_peer_listener_key_error(&owner, error.clone())
                 .await;
-            self.set_peer_state(&address, PeerState::Idle, Some(error), None)
+            self.set_peer_state(&owner, PeerState::Idle, Some(error), None)
                 .await;
         }
         for peer in unreachable_passive_peers(local_addr, peers, v6_only) {
@@ -762,8 +772,6 @@ impl BgpService {
             self.set_peer_state(&peer.address, PeerState::Idle, Some(error), None)
                 .await;
         }
-        // A range has no peer to carry a refused key until one connects, and
-        // then it is refused: the install already logged why.
         for range in unreachable_ranges(local_addr, &self.inner.ranges, v6_only) {
             tracing::warn!(range=%range.cfg.name, prefix=%range.network, listener=%local_addr, "peer range can never connect: the BGP listener does not take connections of its address family");
         }
@@ -1069,7 +1077,7 @@ impl BgpService {
         // session loop below selects between control operations and messages.
         // The task ends when the socket closes or the receiver is dropped.
         let (msg_tx, mut msg_rx) = mpsc::channel::<Result<ReceivedMessage>>(32);
-        tokio::spawn(async move {
+        let reader_task = tokio::spawn(async move {
             let mut reader = reader;
             loop {
                 match read_bgp_message(&mut reader).await {
@@ -1085,6 +1093,12 @@ impl BgpService {
                 }
             }
         });
+        // The framing task owns the socket's read half. Abort it when the
+        // session ends for any reason: a peer that keeps its side open after a
+        // handshake timeout would otherwise leave the task and the descriptor
+        // alive, because the task only notices the closed channel after its
+        // next read returns.
+        let _reader_guard = AbortTaskOnDrop(Some(reader_task));
         self.set_peer_state(&peer.address, PeerState::OpenSent, None, None)
             .await;
         // Bound the whole pre-Established exchange: a silent connection must
@@ -1818,12 +1832,19 @@ impl BgpService {
             task.abort();
             let _ = task.await;
         }
-        self.clear_rib(peer).await;
         if dynamic {
+            // The peer is forgotten below, so this is the last chance to record
+            // that its session ended: without the transition a station keeps the
+            // peer's last table live and the archive loses the only evidence
+            // that the session went away.
+            self.set_peer_state(peer, PeerState::Active, None, None)
+                .await;
+            self.clear_rib(peer).await;
             self.inner.session_ops.write().await.remove(peer);
             self.remove_dynamic_peer(peer, generation).await;
             return Ok(());
         }
+        self.clear_rib(peer).await;
         let new_task = (!cfg.passive).then(|| self.spawn_active_loop(cfg));
         if let Some(runtime) = self.inner.peers.write().await.get_mut(peer) {
             runtime.task = new_task;
@@ -2189,6 +2210,18 @@ async fn handshake_message(
         Err(_) => Err(anyhow!(
             "peer did not send {expected} before the handshake deadline"
         )),
+    }
+}
+
+/// Aborts a task when dropped, so a session that ends (or is aborted) cannot
+/// leave its framing task blocked on a socket nobody will read again.
+struct AbortTaskOnDrop(Option<JoinHandle<()>>);
+
+impl Drop for AbortTaskOnDrop {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
     }
 }
 
@@ -2633,7 +2666,7 @@ fn require_tcp_ao_support(
         return Ok(());
     }
     Err(anyhow!(
-        "tcp_ao_keys are set for {} but this kernel has no TCP-AO (it takes Linux 6.7+ built with CONFIG_TCP_AO); remove the keys or set enabled = false on those peers",
+        "tcp_ao_keys are set for {} but this kernel has no TCP-AO (it takes Linux 6.7+ built with CONFIG_TCP_AO); remove the keys, or set enabled = false on a configured peer",
         needing.join(", ")
     ))
 }
@@ -3200,27 +3233,28 @@ mod tests {
     /// explicitly: a host with `net.ipv6.bindv6only=1` must not change the
     /// expected answer.
     #[cfg(target_os = "linux")]
+    fn set_v6_only(socket: &TcpSocket, value: libc::c_int) {
+        // SAFETY: the option value outlives the call and matches IPV6_V6ONLY.
+        let rc = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_IPV6,
+                libc::IPV6_V6ONLY,
+                &value as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(
+            rc,
+            0,
+            "set IPV6_V6ONLY={value}: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn v6_only_is_read_from_the_bound_socket() {
-        fn set_v6_only(socket: &TcpSocket, value: libc::c_int) {
-            // SAFETY: the option value outlives the call and matches IPV6_V6ONLY.
-            let rc = unsafe {
-                libc::setsockopt(
-                    socket.as_raw_fd(),
-                    libc::IPPROTO_IPV6,
-                    libc::IPV6_V6ONLY,
-                    &value as *const _ as *const libc::c_void,
-                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                )
-            };
-            assert_eq!(
-                rc,
-                0,
-                "set IPV6_V6ONLY={value}: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-
         let dual = TcpSocket::new_v6().unwrap();
         set_v6_only(&dual, 0);
         dual.bind("[::]:0".parse().unwrap()).unwrap();
@@ -3280,7 +3314,7 @@ mod tests {
     }
 
     #[test]
-    fn the_tcp_ao_probe_runs_only_for_an_enabled_tcp_ao_peer() {
+    fn the_tcp_ao_probe_runs_only_when_an_enabled_peer_or_range_uses_tcp_ao() {
         let ao_peer = |address: &str, enabled: bool| PeerConfig {
             tcp_ao_keys: vec![TcpAoKeyConfig {
                 send_id: 1,
@@ -3333,6 +3367,51 @@ mod tests {
             format!("{error:#}").contains("could not tell whether the kernel implements TCP-AO"),
             "{error:#}"
         );
+
+        // A range is a second source of TCP-AO keys: a plain range must not
+        // probe, and a range with keys must.
+        let range = |ao: bool| PeerRangeConfig {
+            name: "operator-x".to_string(),
+            prefix: "2001:db8:100::/64".to_string(),
+            remote_as: 65_002,
+            local_as: None,
+            max_peers: 10,
+            hold_time_secs: 90,
+            route_refresh: true,
+            password: None,
+            tcp_ao_keys: if ao {
+                vec![TcpAoKeyConfig {
+                    send_id: 3,
+                    recv_id: 4,
+                    algorithm: crate::config::TcpAoAlgorithm::HmacSha1_96,
+                    secret: "range-secret".to_string(),
+                    current: false,
+                }]
+            } else {
+                vec![]
+            },
+        };
+        let mut called = false;
+        assert_eq!(
+            probe_kernel_tcp_ao(&[], &[range(false)], || {
+                called = true;
+                Ok(true)
+            })
+            .unwrap(),
+            None
+        );
+        assert!(!called, "a range without TCP-AO keys must not probe");
+
+        let mut called = false;
+        assert_eq!(
+            probe_kernel_tcp_ao(&[], &[range(true)], || {
+                called = true;
+                Ok(true)
+            })
+            .unwrap(),
+            Some(true)
+        );
+        assert!(called, "a range with TCP-AO keys must probe");
     }
 
     #[test]
@@ -3713,7 +3792,10 @@ mod tests {
 
         #[cfg(target_os = "linux")]
         {
+            // Pin the option the assertions below describe: a host with
+            // `net.ipv6.bindv6only=1` must not change the outcome.
             let socket = TcpSocket::new_v6().unwrap();
+            set_v6_only(&socket, 0);
             socket.bind("[::]:0".parse().unwrap()).unwrap();
             let bound = socket.local_addr().unwrap();
             let (unkeyed, failures) = install_listener_auth_keys(
@@ -3726,6 +3808,22 @@ mod tests {
                 unkeyed.is_empty() && failures.is_empty(),
                 "a dual-stack listener keys both ranges: {failures:?}"
             );
+
+            // With `net.ipv6.bindv6only=1` the same listener takes no IPv4
+            // connection, so the IPv4 range is left unkeyed instead of the
+            // installer silently believing it holds a key the kernel can
+            // never match.
+            let (unkeyed, failures) = install_listener_auth_keys(
+                bound,
+                socket.as_raw_fd(),
+                &range_auth_keys(&ranges),
+                true,
+            );
+            assert_eq!(
+                unkeyed,
+                HashSet::from(["192.0.2.0/24".parse::<IpNet>().unwrap()])
+            );
+            assert!(failures.is_empty(), "{failures:?}");
         }
     }
 
@@ -4513,6 +4611,44 @@ enabled = false
 "#,
         )
         .expect("test config parses")
+    }
+
+    /// `make_runtime` must not spawn: `start_peers` owns the one loop per
+    /// active peer. A second loop shows up as a second TCP connection from the
+    /// same peer, which nothing else in the suite observes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_active_peer_runs_a_single_loop() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut cfg = test_service_config();
+        cfg.peers = vec![PeerConfig {
+            address: "127.0.0.1".to_string(),
+            remote_as: 65_002,
+            local_as: None,
+            hold_time_secs: 30,
+            connect_retry_secs: 30,
+            remote_port: port,
+            local_address: None,
+            enabled: true,
+            passive: false,
+            route_refresh: false,
+            name: None,
+            password: None,
+            tcp_ao_keys: vec![],
+        }];
+        let (event_tx, _events) = broadcast::channel(64);
+        let service = BgpService::new(&cfg, event_tx).await.unwrap();
+
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut accepted = 0;
+        while timeout_at(deadline, listener.accept()).await.is_ok() {
+            accepted += 1;
+        }
+        assert_eq!(
+            accepted, 1,
+            "one active peer opened {accepted} connections, so two loops ran"
+        );
+        drop(service);
     }
 
     #[tokio::test]
