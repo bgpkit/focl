@@ -553,6 +553,109 @@ async fn resetting_a_dynamic_peer_archives_its_session_end() -> Result<()> {
     Ok(())
 }
 
+/// `peer reset` on a configured peer stops its session, and that stop has to be
+/// recorded: a station that never sees the Peer Down keeps the peer's last
+/// table live, and the archive loses the only evidence the session went away.
+#[tokio::test]
+async fn resetting_a_configured_peer_archives_its_session_end() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let port = StdTcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    let archive_root = temp.path().join("archive");
+    let cfg = FoclConfig {
+        global: GlobalConfig {
+            asn: FOCL_AS,
+            router_id: "192.0.2.1".to_string(),
+            listen: true,
+            listen_addr: format!("127.0.0.1:{port}"),
+            control_socket: temp.path().join("focld.sock"),
+            log_level: "warn".to_string(),
+        },
+        peers: vec![PeerConfig {
+            address: "127.0.0.1".to_string(),
+            remote_as: PEER_AS,
+            local_as: None,
+            hold_time_secs: 30,
+            connect_retry_secs: 1,
+            remote_port: port,
+            local_address: None,
+            enabled: true,
+            passive: true,
+            route_refresh: true,
+            name: None,
+            password: None,
+            tcp_ao_keys: vec![],
+        }],
+        peer_ranges: vec![],
+        prefixes: vec![],
+        archive: ArchiveConfig {
+            enabled: true,
+            root: archive_root.clone(),
+            tmp_root: archive_root.join(".tmp"),
+            ..ArchiveConfig::default()
+        },
+        bmp: BmpConfig::default(),
+    };
+    let archive = ArchiveService::new(cfg.archive.clone(), Ipv4Addr::new(192, 0, 2, 1)).await?;
+    let bgp =
+        BgpService::new_with_archive(&cfg, archive.event_sender(), Some(Arc::clone(&archive)))
+            .await?;
+
+    let stream = establish_peer_session(port, capabilities()).await?;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if archive.status().await?.updates_record_count >= 3 {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .context("the establishment state changes should be archived")??;
+    let before = archive.status().await?.updates_record_count;
+
+    bgp.peer_reset("127.0.0.1").await?;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if archive.status().await?.updates_record_count > before {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .context("resetting a configured peer should archive its session end")??;
+    drop(stream);
+
+    archive.rollover(ArchiveStream::Updates).await?;
+    let mut ended = false;
+    for entry in walkdir::WalkDir::new(&archive_root) {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !entry.file_type().is_file() || !name.ends_with(".gz") {
+            continue;
+        }
+        let mut decoded = Vec::new();
+        GzDecoder::new(std::fs::File::open(entry.path())?).read_to_end(&mut decoded)?;
+        let mut cursor = Cursor::new(decoded);
+        while (cursor.position() as usize) < cursor.get_ref().len() {
+            let record = parse_mrt_record(&mut cursor)?;
+            if let MrtMessage::Bgp4Mp(Bgp4MpEnum::StateChange(state)) = record.message {
+                if state.old_state == BgpState::Established
+                    && state.new_state != BgpState::Established
+                    && state.peer_ip == IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))
+                {
+                    ended = true;
+                }
+            }
+        }
+    }
+    assert!(
+        ended,
+        "the configured peer's exit from Established was not archived after a reset"
+    );
+    Ok(())
+}
+
 /// Builds a service with one passive peer and the given configured prefixes.
 async fn service_with_prefixes(
     temp: &tempfile::TempDir,

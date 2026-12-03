@@ -1826,6 +1826,10 @@ impl BgpService {
             let runtime = peers
                 .get_mut(peer)
                 .ok_or_else(|| anyhow!("peer {peer} not found"))?;
+            // Take the newest claim: an inbound connection that arrives while
+            // the old task is stopping takes a higher generation, and the
+            // checks below then leave that session alone.
+            runtime.generation += 1;
             (
                 runtime.cfg.clone(),
                 runtime.task.take(),
@@ -1836,6 +1840,10 @@ impl BgpService {
         if let Some(task) = old_task {
             task.abort();
             let _ = task.await;
+        }
+        // A newer claim may own the peer by now; then this reset is done.
+        if !self.peer_generation_is(peer, generation).await {
+            return Ok(());
         }
         if dynamic {
             // The peer is forgotten below, so this is the last chance to record
@@ -1849,13 +1857,33 @@ impl BgpService {
             self.remove_dynamic_peer(peer, generation).await;
             return Ok(());
         }
+        // The session is gone, and a configured peer starts over: record the
+        // end before the new loop reports its first state.
+        self.set_peer_state(peer, PeerState::Idle, None, None).await;
         self.clear_rib(peer).await;
         let new_task = (!cfg.passive).then(|| self.spawn_active_loop(cfg));
-        if let Some(runtime) = self.inner.peers.write().await.get_mut(peer) {
-            runtime.task = new_task;
-            runtime.info.state = PeerState::Idle;
+        let mut peers = self.inner.peers.write().await;
+        match peers.get_mut(peer) {
+            Some(runtime) if runtime.generation == generation => runtime.task = new_task,
+            _ => {
+                // A newer claim took the peer while this reset ran; the loop
+                // started above must not outlive it.
+                if let Some(task) = new_task {
+                    task.abort();
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Whether `peer` still holds the claim `generation`.
+    async fn peer_generation_is(&self, peer: &str, generation: u64) -> bool {
+        self.inner
+            .peers
+            .read()
+            .await
+            .get(peer)
+            .is_some_and(|runtime| runtime.generation == generation)
     }
 
     /// Effective originated prefix set with provenance and status.

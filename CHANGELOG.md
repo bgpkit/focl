@@ -22,6 +22,11 @@ All notable changes to this project will be documented in this file.
 
 ### Bug fixes
 
+* **`focl peer reset` records the session it ends** - resetting a configured peer stopped its
+  session without a state change, so a BMP station kept the peer's last table live and the archive
+  never recorded that the session went away. The reset now records the exit before the peer starts
+  over, and a session that an inbound connection claimed while the reset ran is left alone instead
+  of having its handle overwritten.
 * **A silent connection cannot hold a dynamic peer slot** - the OPEN/KEEPALIVE exchange now runs
   under a deadline equal to the peer's or range's configured hold time (the default hold time, 90 s,
   when a peer disables the session timers). Before, a host inside a range could complete TCP and
