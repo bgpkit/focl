@@ -12,6 +12,8 @@ pub struct FoclConfig {
     #[serde(default)]
     pub peers: Vec<PeerConfig>,
     #[serde(default)]
+    pub peer_ranges: Vec<PeerRangeConfig>,
+    #[serde(default)]
     pub prefixes: Vec<PrefixConfig>,
     #[serde(default)]
     pub archive: ArchiveConfig,
@@ -249,6 +251,7 @@ impl FoclConfig {
         }
 
         self.validate_bmp()?;
+        self.validate_peer_ranges()?;
 
         for prefix in &self.prefixes {
             prefix.network.parse::<IpNet>().with_context(|| {
@@ -264,6 +267,89 @@ impl FoclConfig {
 
         self.archive.validate()?;
 
+        Ok(())
+    }
+
+    fn validate_peer_ranges(&self) -> Result<()> {
+        if !self.peer_ranges.is_empty() && !self.global.listen {
+            bail!("[[peer_ranges]] needs [global].listen = true: a dynamic peer only ever connects in");
+        }
+        let mut names = std::collections::HashSet::new();
+        let mut networks: Vec<(&str, IpNet)> = Vec::new();
+        for range in &self.peer_ranges {
+            if range.name.is_empty() {
+                bail!("[[peer_ranges]] {} needs a name", range.prefix);
+            }
+            if !names.insert(range.name.as_str()) {
+                bail!("duplicate peer range name {}", range.name);
+            }
+            let network = range.network()?;
+            if range.remote_as == 0 {
+                bail!("peer range {} has invalid remote_as 0", range.name);
+            }
+            if range.hold_time_secs != 0 && range.hold_time_secs < 3 {
+                bail!(
+                    "peer range {} has invalid hold_time_secs {}; must be 0 or >=3",
+                    range.name,
+                    range.hold_time_secs
+                );
+            }
+            if range.max_peers == 0 {
+                bail!(
+                    "peer range {} has invalid max_peers 0; must be >= 1",
+                    range.name
+                );
+            }
+            validate_auth(
+                &format!("peer range {}", range.name),
+                range.password.as_deref(),
+                &range.tcp_ao_keys,
+            )?;
+            // An inbound connection could otherwise belong to either range.
+            if let Some((other, _)) = networks
+                .iter()
+                .find(|(_, other)| other.contains(&network) || network.contains(other))
+            {
+                bail!(
+                    "peer ranges {other} and {} overlap; a connection has to belong to one range",
+                    range.name
+                );
+            }
+            networks.push((&range.name, network));
+            if range.password.is_some() || !range.tcp_ao_keys.is_empty() {
+                // The kernel looks a key up by the connection's address, so
+                // the range's prefix key would also cover this peer: Linux
+                // TCP-MD5 picks the longest matching key, and TCP-AO refuses
+                // a second key whose KeyIDs overlap (RFC 5925 s3.1).
+                if let Some(peer) = self.peers.iter().find(|peer| {
+                    peer.enabled
+                        && peer
+                            .address
+                            .parse::<std::net::IpAddr>()
+                            .is_ok_and(|address| network.contains(&address.to_canonical()))
+                }) {
+                    bail!(
+                        "peer {} lies inside peer range {} ({}), which authenticates; the range's key would apply to that peer's connections too, so move the peer out of the range or drop the range's authentication",
+                        peer.address,
+                        range.name,
+                        network
+                    );
+                }
+            }
+        }
+        // TABLE_DUMP_V2 numbers a RIB snapshot's peers with 16 bits.
+        let most_peers = self.peers.iter().filter(|peer| peer.enabled).count() as u64
+            + self
+                .peer_ranges
+                .iter()
+                .map(|range| u64::from(range.max_peers))
+                .sum::<u64>();
+        if most_peers > u64::from(u16::MAX) {
+            bail!(
+                "the enabled peers plus every peer range's max_peers come to {most_peers}, over the {} peers a TABLE_DUMP_V2 RIB snapshot can hold",
+                u16::MAX
+            );
+        }
         Ok(())
     }
 }
@@ -380,6 +466,122 @@ impl fmt::Debug for PeerConfig {
     }
 }
 
+/// One `[[peer_ranges]]` table: focld accepts a BGP session from any address
+/// inside `prefix` and creates the peer when it connects (a dynamic peer),
+/// and forgets it once the session ends. Those sessions are always passive.
+/// An unknown key is an error, as for `[[peers]]`.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerRangeConfig {
+    /// Shown as the `range` of each of its peers in `focl peer list`.
+    pub name: String,
+    /// A network address, as in `2001:db8:100::/64`.
+    pub prefix: String,
+    pub remote_as: u32,
+    #[serde(default)]
+    pub local_as: Option<u32>,
+    /// How many peers of this range can hold a session at once.
+    #[serde(default = "default_max_peers")]
+    pub max_peers: u32,
+    #[serde(default = "default_hold_time")]
+    pub hold_time_secs: u16,
+    #[serde(default = "default_true")]
+    pub route_refresh: bool,
+    /// TCP-MD5 (RFC 2385) password. Mutually exclusive with `tcp_ao_keys`.
+    #[serde(default)]
+    pub password: Option<String>,
+    /// TCP-AO (RFC 5925) master key tuples. Mutually exclusive with
+    /// `password`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tcp_ao_keys: Vec<TcpAoKeyConfig>,
+}
+
+impl PeerRangeConfig {
+    /// The range's prefix. Has to be the network address: TCP-AO refuses a
+    /// prefix key with host bits set. A v4-mapped prefix is refused, as an
+    /// accepted IPv4 connection is matched in its IPv4 form.
+    pub fn network(&self) -> Result<IpNet> {
+        let network = self.prefix.parse::<IpNet>().with_context(|| {
+            format!(
+                "peer range {} has an invalid prefix {}; expected an IP prefix such as 2001:db8::/64",
+                self.name, self.prefix
+            )
+        })?;
+        if network != network.trunc() {
+            bail!(
+                "peer range {} prefix {} has host bits set; did you mean {}?",
+                self.name,
+                self.prefix,
+                network.trunc()
+            );
+        }
+        if let IpNet::V6(v6) = network {
+            if v6.prefix_len() >= 96 && v6.network().to_ipv4_mapped().is_some() {
+                bail!(
+                    "peer range {} prefix {} is v4-mapped; write it as an IPv4 prefix",
+                    self.name,
+                    self.prefix
+                );
+            }
+        }
+        Ok(network)
+    }
+
+    /// The settings of the dynamic peer at `address`. It is passive, and it
+    /// carries none of the range's secrets: they stay on the range, whose key
+    /// the listener holds and checks before a session starts.
+    pub fn peer_config(&self, address: String) -> PeerConfig {
+        PeerConfig {
+            address,
+            remote_as: self.remote_as,
+            local_as: self.local_as,
+            hold_time_secs: self.hold_time_secs,
+            connect_retry_secs: default_connect_retry(),
+            remote_port: default_remote_port(),
+            local_address: None,
+            enabled: true,
+            passive: true,
+            route_refresh: self.route_refresh,
+            name: None,
+            password: None,
+            tcp_ao_keys: Vec::new(),
+        }
+    }
+}
+
+/// Leaves the TCP-MD5 password out, like `PeerConfig`'s `Debug`.
+impl fmt::Debug for PeerRangeConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            name,
+            prefix,
+            remote_as,
+            local_as,
+            max_peers,
+            hold_time_secs,
+            route_refresh,
+            password,
+            tcp_ao_keys,
+        } = self;
+        f.debug_struct("PeerRangeConfig")
+            .field("name", name)
+            .field("prefix", prefix)
+            .field("remote_as", remote_as)
+            .field("local_as", local_as)
+            .field("max_peers", max_peers)
+            .field("hold_time_secs", hold_time_secs)
+            .field("route_refresh", route_refresh)
+            .field("password", &password.as_ref().map(|_| Redacted))
+            .field("tcp_ao_keys", tcp_ao_keys)
+            .finish()
+    }
+}
+
+/// FRR's default `bgp listen limit`.
+fn default_max_peers() -> u32 {
+    100
+}
+
 /// The longest TCP-MD5 password or TCP-AO secret the Linux kernel accepts.
 pub const TCP_AUTH_MAX_KEY_LEN: usize = 80;
 
@@ -430,60 +632,56 @@ pub enum TcpAoAlgorithm {
 }
 
 fn validate_peer_auth(peer: &PeerConfig) -> Result<()> {
-    if let Some(password) = &peer.password {
-        if password.is_empty() || password.len() > TCP_AUTH_MAX_KEY_LEN {
-            bail!(
-                "peer {} has an invalid password; must be 1-{TCP_AUTH_MAX_KEY_LEN} bytes",
-                peer.address
-            );
-        }
-    }
     // Sessions are keyed by a literal address: the active path parses the peer
     // address, the listener matches inbound connections against it, and both
     // kernel authentication options are keyed by address.
     if peer.address.parse::<std::net::IpAddr>().is_err() {
         bail!("peer {} needs a literal IP address", peer.address);
     }
-    if peer.tcp_ao_keys.is_empty() {
+    validate_auth(
+        &format!("peer {}", peer.address),
+        peer.password.as_deref(),
+        &peer.tcp_ao_keys,
+    )
+}
+
+/// The authentication rules shared by `[[peers]]` and `[[peer_ranges]]`.
+/// `owner` names the table in errors.
+fn validate_auth(
+    owner: &str,
+    password: Option<&str>,
+    tcp_ao_keys: &[TcpAoKeyConfig],
+) -> Result<()> {
+    if let Some(password) = password {
+        if password.is_empty() || password.len() > TCP_AUTH_MAX_KEY_LEN {
+            bail!("{owner} has an invalid password; must be 1-{TCP_AUTH_MAX_KEY_LEN} bytes");
+        }
+    }
+    if tcp_ao_keys.is_empty() {
         return Ok(());
     }
-    if peer.password.is_some() {
-        bail!(
-            "peer {} sets both password (TCP-MD5) and tcp_ao_keys (TCP-AO); pick one",
-            peer.address
-        );
+    if password.is_some() {
+        bail!("{owner} sets both password (TCP-MD5) and tcp_ao_keys (TCP-AO); pick one");
     }
     let mut send_ids = std::collections::HashSet::new();
     let mut recv_ids = std::collections::HashSet::new();
-    for key in &peer.tcp_ao_keys {
+    for key in tcp_ao_keys {
         if key.secret.is_empty() || key.secret.len() > TCP_AUTH_MAX_KEY_LEN {
             bail!(
-                "peer {} has a TCP-AO key (send_id {}) with an invalid secret; must be 1-{TCP_AUTH_MAX_KEY_LEN} bytes",
-                peer.address,
+                "{owner} has a TCP-AO key (send_id {}) with an invalid secret; must be 1-{TCP_AUTH_MAX_KEY_LEN} bytes",
                 key.send_id
             );
         }
         // RFC 5925 s3.1: a KeyID has to identify a single MKT per direction.
         if !send_ids.insert(key.send_id) {
-            bail!(
-                "peer {} has duplicate TCP-AO send_id {}",
-                peer.address,
-                key.send_id
-            );
+            bail!("{owner} has duplicate TCP-AO send_id {}", key.send_id);
         }
         if !recv_ids.insert(key.recv_id) {
-            bail!(
-                "peer {} has duplicate TCP-AO recv_id {}",
-                peer.address,
-                key.recv_id
-            );
+            bail!("{owner} has duplicate TCP-AO recv_id {}", key.recv_id);
         }
     }
-    if peer.tcp_ao_keys.iter().filter(|key| key.current).count() > 1 {
-        bail!(
-            "peer {} marks more than one TCP-AO key as current",
-            peer.address
-        );
+    if tcp_ao_keys.iter().filter(|key| key.current).count() > 1 {
+        bail!("{owner} marks more than one TCP-AO key as current");
     }
     Ok(())
 }
@@ -1255,5 +1453,223 @@ current = true
         cfg.peers[0].tcp_ao_keys[0].secret = "x".repeat(TCP_AUTH_MAX_KEY_LEN);
         cfg.validate()
             .expect("an 80-byte secret is the kernel maximum");
+    }
+
+    const PEER_RANGE: &str = r#"
+[global]
+asn = 65001
+router_id = "192.0.2.1"
+
+[[peers]]
+address = "198.51.100.1"
+remote_as = 65002
+
+[[peer_ranges]]
+name = "operator-x"
+prefix = "2001:db8:100::/64"
+remote_as = 64500
+"#;
+
+    fn range_config() -> FoclConfig {
+        toml::from_str(PEER_RANGE).expect("toml should parse")
+    }
+
+    #[test]
+    fn parses_a_peer_range_with_defaults_and_roundtrips_it() {
+        let cfg = range_config();
+        cfg.validate().expect("the range should validate");
+        let range = &cfg.peer_ranges[0];
+        assert_eq!(
+            range.network().unwrap(),
+            "2001:db8:100::/64".parse::<IpNet>().unwrap()
+        );
+        assert_eq!(range.max_peers, 100);
+        assert_eq!(range.hold_time_secs, 90);
+        assert!(range.route_refresh);
+        assert_eq!((range.local_as, &range.password), (None, &None));
+
+        let encoded = toml::to_string(&cfg).expect("config should serialize");
+        let reparsed: FoclConfig = toml::from_str(&encoded).expect("roundtrip should parse");
+        assert_eq!(reparsed.peer_ranges[0].prefix, range.prefix);
+
+        // A config without ranges keeps working.
+        assert!(tcp_ao_config().peer_ranges.is_empty());
+    }
+
+    #[test]
+    fn a_dynamic_peer_takes_the_range_settings_but_not_its_secrets() {
+        let mut cfg = range_config();
+        let range = &mut cfg.peer_ranges[0];
+        range.password = Some("range-secret".to_string());
+        range.local_as = Some(65_010);
+        range.hold_time_secs = 30;
+        range.route_refresh = false;
+        let peer = range.peer_config("2001:db8:100::7".to_string());
+        assert_eq!(peer.address, "2001:db8:100::7");
+        assert_eq!((peer.remote_as, peer.local_as), (64_500, Some(65_010)));
+        assert_eq!(peer.hold_time_secs, 30);
+        assert!(peer.passive && peer.enabled && !peer.route_refresh);
+        assert!(peer.password.is_none() && peer.tcp_ao_keys.is_empty());
+    }
+
+    #[test]
+    fn rejects_peer_range_prefixes_that_are_not_a_network() {
+        for (prefix, expected) in [
+            (
+                "2001:db8:100::1/64",
+                "host bits set; did you mean 2001:db8:100::/64?",
+            ),
+            ("2001:db8:100::", "invalid prefix"),
+            ("operator.example/64", "invalid prefix"),
+            (
+                "::ffff:192.0.2.0/120",
+                "v4-mapped; write it as an IPv4 prefix",
+            ),
+        ] {
+            let mut cfg = range_config();
+            cfg.peer_ranges[0].prefix = prefix.to_string();
+            let error = validation_error(&cfg);
+            assert!(error.contains(expected), "{prefix}: {error}");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_peer_range_settings() {
+        let check = |change: &dyn Fn(&mut PeerRangeConfig), expected: &str| {
+            let mut cfg = range_config();
+            change(&mut cfg.peer_ranges[0]);
+            let error = validation_error(&cfg);
+            assert!(error.contains(expected), "{error}");
+        };
+        check(&|range| range.remote_as = 0, "invalid remote_as 0");
+        check(&|range| range.max_peers = 0, "invalid max_peers 0");
+        check(
+            &|range| range.hold_time_secs = 2,
+            "invalid hold_time_secs 2",
+        );
+        check(&|range| range.name.clear(), "needs a name");
+        // The authentication rules are the ones `[[peers]]` follows.
+        check(
+            &|range| {
+                range.password = Some("md5".to_string());
+                range.tcp_ao_keys = tcp_ao_config().peers[0].tcp_ao_keys.clone();
+            },
+            "peer range operator-x sets both password (TCP-MD5) and tcp_ao_keys (TCP-AO); pick one",
+        );
+        check(
+            &|range| range.password = Some("x".repeat(TCP_AUTH_MAX_KEY_LEN + 1)),
+            "peer range operator-x has an invalid password",
+        );
+        check(
+            &|range| {
+                range.tcp_ao_keys = tcp_ao_config().peers[0].tcp_ao_keys.clone();
+                range.tcp_ao_keys[1].send_id = 1;
+            },
+            "peer range operator-x has duplicate TCP-AO send_id 1",
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_or_overlapping_peer_ranges() {
+        let mut cfg = range_config();
+        let mut second = cfg.peer_ranges[0].clone();
+        second.prefix = "2001:db8:200::/64".to_string();
+        cfg.peer_ranges.push(second);
+        assert!(validation_error(&cfg).contains("duplicate peer range name operator-x"));
+
+        cfg.peer_ranges[1].name = "operator-y".to_string();
+        cfg.validate().expect("disjoint ranges validate");
+
+        // Either one inside the other is an overlap, whatever the order.
+        for prefix in ["2001:db8:100::/80", "2001:db8::/32"] {
+            cfg.peer_ranges[1].prefix = prefix.to_string();
+            assert!(
+                validation_error(&cfg).contains("peer ranges operator-x and operator-y overlap"),
+                "{prefix}"
+            );
+        }
+        // Families never overlap.
+        cfg.peer_ranges[1].prefix = "0.0.0.0/0".to_string();
+        cfg.validate().expect("an IPv4 range next to an IPv6 one");
+    }
+
+    #[test]
+    fn peer_ranges_need_the_listener() {
+        let mut cfg = range_config();
+        cfg.global.listen = false;
+        assert!(validation_error(&cfg).contains("needs [global].listen = true"));
+    }
+
+    #[test]
+    fn a_configured_peer_inside_a_range_that_authenticates_is_rejected() {
+        let mut cfg = range_config();
+        cfg.peers[0].address = "2001:db8:100::1".to_string();
+        cfg.validate()
+            .expect("a configured peer inside a range without keys wins over it");
+
+        cfg.peer_ranges[0].password = Some("range-secret".to_string());
+        let error = validation_error(&cfg);
+        assert!(
+            error.contains("peer 2001:db8:100::1 lies inside peer range operator-x"),
+            "{error}"
+        );
+
+        // Also when the peer authenticates itself, and with TCP-AO.
+        cfg.peers[0].password = Some("peer-secret".to_string());
+        assert!(validation_error(&cfg).contains("lies inside peer range operator-x"));
+        cfg.peer_ranges[0].password = None;
+        cfg.peer_ranges[0].tcp_ao_keys = tcp_ao_config().peers[0].tcp_ao_keys.clone();
+        assert!(validation_error(&cfg).contains("lies inside peer range operator-x"));
+
+        // A disabled peer has no key on the listener to collide with.
+        cfg.peers[0].enabled = false;
+        cfg.validate().expect("a disabled peer inside the range");
+
+        // An IPv4 peer spelled v4-mapped is inside an IPv4 range.
+        let mut cfg = range_config();
+        cfg.peer_ranges[0].prefix = "192.0.2.0/24".to_string();
+        cfg.peer_ranges[0].password = Some("range-secret".to_string());
+        cfg.peers[0].address = "::ffff:192.0.2.9".to_string();
+        assert!(validation_error(&cfg).contains("lies inside peer range operator-x"));
+    }
+
+    #[test]
+    fn peer_ranges_fit_a_table_dump_v2_snapshot() {
+        let mut cfg = range_config();
+        cfg.peer_ranges[0].max_peers = u32::from(u16::MAX) - 1;
+        cfg.validate().expect("one peer plus 65534 dynamic ones");
+        cfg.peer_ranges[0].max_peers += 1;
+        assert!(validation_error(&cfg).contains("come to 65536"));
+    }
+
+    #[test]
+    fn rejects_unknown_peer_range_fields() {
+        let error = toml::from_str::<FoclConfig>(
+            &PEER_RANGE.replace("remote_as = 64500", "remote_as = 64500\npasive = true"),
+        )
+        .expect_err("an unknown field should be rejected")
+        .to_string();
+        assert!(error.contains("unknown field `pasive`"), "{error}");
+    }
+
+    #[test]
+    fn debug_output_leaves_out_the_peer_range_secrets() {
+        let mut cfg = range_config();
+        let range = &mut cfg.peer_ranges[0];
+        range.password = Some("range-md5".to_string());
+        let printed = format!("{cfg:?}");
+        assert!(printed.contains("name: \"operator-x\""), "{printed}");
+        assert!(printed.contains("password: Some(<redacted>)"), "{printed}");
+        assert!(!printed.contains("range-md5"), "{printed}");
+
+        let range = &mut cfg.peer_ranges[0];
+        range.password = None;
+        range.tcp_ao_keys = tcp_ao_config().peers[0].tcp_ao_keys.clone();
+        let printed = format!("{range:?}");
+        assert!(printed.contains("secret: <redacted>"), "{printed}");
+        assert!(
+            !printed.contains("first") && !printed.contains("second"),
+            "{printed}"
+        );
     }
 }

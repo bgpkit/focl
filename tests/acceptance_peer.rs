@@ -1,3 +1,8 @@
+// The loopback-range tests bind 127.0.0.2+ as the peer source address, which
+// needs the Linux-style loopback /8; on other hosts those tests and their
+// helpers are compiled out, which leaves this crate with unused items.
+#![cfg_attr(not(target_os = "linux"), allow(unused_imports, dead_code))]
+
 use std::io::{Cursor, Read};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdTcpListener};
 use std::sync::Arc;
@@ -19,8 +24,8 @@ use focl::bgp::{
     tcp_ao_supported, BgpService, PrefixSource, PrefixStatus, TcpSocketExt, TcpStreamExt,
 };
 use focl::config::{
-    ArchiveConfig, BmpConfig, FoclConfig, GlobalConfig, PeerConfig, PrefixConfig, TcpAoAlgorithm,
-    TcpAoKeyConfig,
+    ArchiveConfig, BmpConfig, FoclConfig, GlobalConfig, PeerConfig, PeerRangeConfig, PrefixConfig,
+    TcpAoAlgorithm, TcpAoKeyConfig,
 };
 use focl::types::{Event, PeerAuthMode, PeerState};
 use ipnet::IpNet;
@@ -72,6 +77,7 @@ async fn configured_prefixes_exchange_bidirectionally_and_archive() -> Result<()
             password: None,
             tcp_ao_keys: vec![],
         }],
+        peer_ranges: vec![],
         prefixes: vec![
             PrefixConfig {
                 network: "198.51.100.0/24".to_string(),
@@ -243,6 +249,7 @@ async fn rib_snapshot_carries_the_live_adj_rib_in() -> Result<()> {
             password: None,
             tcp_ao_keys: vec![],
         }],
+        peer_ranges: vec![],
         prefixes: vec![],
         archive: ArchiveConfig {
             enabled: true,
@@ -375,6 +382,7 @@ async fn session_end_archives_the_established_to_active_transition() -> Result<(
             password: None,
             tcp_ao_keys: vec![],
         }],
+        peer_ranges: vec![],
         prefixes: vec![],
         archive: ArchiveConfig {
             enabled: true,
@@ -446,6 +454,101 @@ async fn session_end_archives_the_established_to_active_transition() -> Result<(
     assert_eq!(
         transition.local_addr,
         IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))
+    );
+    Ok(())
+}
+
+/// `peer reset` on a dynamic peer ends its session *and* forgets the peer, so
+/// the exit transition has to be archived and reported before the peer is
+/// removed; otherwise a station keeps the peer's last table live and the
+/// archive never records that the session went away.
+#[tokio::test]
+#[cfg(target_os = "linux")]
+async fn resetting_a_dynamic_peer_archives_its_session_end() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let port = StdTcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    let archive_root = temp.path().join("archive");
+    let cfg = FoclConfig {
+        global: GlobalConfig {
+            asn: FOCL_AS,
+            router_id: "192.0.2.1".to_string(),
+            listen: true,
+            listen_addr: format!("127.0.0.1:{port}"),
+            control_socket: temp.path().join("focld.sock"),
+            log_level: "warn".to_string(),
+        },
+        peers: vec![],
+        peer_ranges: vec![test_range("127.0.0.0/24", 4)],
+        prefixes: vec![],
+        archive: ArchiveConfig {
+            enabled: true,
+            root: archive_root.clone(),
+            tmp_root: archive_root.join(".tmp"),
+            ..ArchiveConfig::default()
+        },
+        bmp: BmpConfig::default(),
+    };
+    let archive = ArchiveService::new(cfg.archive.clone(), Ipv4Addr::new(192, 0, 2, 1)).await?;
+    let bgp =
+        BgpService::new_with_archive(&cfg, archive.event_sender(), Some(Arc::clone(&archive)))
+            .await?;
+
+    let stream = establish_session_from([127, 0, 0, 2], port).await?;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if archive.status().await?.updates_record_count >= 3 {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .context("the establishment state changes should be archived")??;
+    let before = archive.status().await?.updates_record_count;
+
+    bgp.peer_reset("127.0.0.2").await?;
+    assert!(
+        bgp.peer_show("127.0.0.2").await.is_none(),
+        "a reset dynamic peer has to be forgotten"
+    );
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if archive.status().await?.updates_record_count > before {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .context("resetting the peer should archive its session end")??;
+    drop(stream);
+
+    archive.rollover(ArchiveStream::Updates).await?;
+    let mut found = false;
+    for entry in walkdir::WalkDir::new(&archive_root) {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !entry.file_type().is_file() || !name.ends_with(".gz") {
+            continue;
+        }
+        let mut decoded = Vec::new();
+        GzDecoder::new(std::fs::File::open(entry.path())?).read_to_end(&mut decoded)?;
+        let mut cursor = Cursor::new(decoded);
+        while (cursor.position() as usize) < cursor.get_ref().len() {
+            let record = parse_mrt_record(&mut cursor)?;
+            if let MrtMessage::Bgp4Mp(Bgp4MpEnum::StateChange(state)) = record.message {
+                if state.old_state == BgpState::Established
+                    && state.new_state == BgpState::Active
+                    && state.peer_ip == IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))
+                {
+                    found = true;
+                }
+            }
+        }
+    }
+    assert!(
+        found,
+        "the dynamic peer's Established -> Active transition was not archived"
     );
     Ok(())
 }
@@ -522,6 +625,7 @@ async fn start_service_with_peers(
             log_level: "warn".to_string(),
         },
         peers,
+        peer_ranges: vec![],
         prefixes,
         archive: ArchiveConfig {
             enabled: false,
@@ -807,6 +911,7 @@ fn assert_peer_side_tcp_ao(stream: &TcpStream) -> Result<()> {
 /// Whether focld sends its OPEN on a connection from `socket`: false when
 /// the connect or the OPEN does not arrive in time. The kernel silently drops
 /// a SYN that fails authentication, so a refused peer just times out.
+#[cfg(target_os = "linux")]
 async fn receives_open(socket: TcpSocket, remote: SocketAddr) -> bool {
     let Ok(Ok(mut stream)) = timeout(Duration::from_secs(2), socket.connect(remote)).await else {
         return false;
@@ -1662,6 +1767,436 @@ async fn read_message(stream: &mut TcpStream) -> Result<BgpMessage> {
     parse_bgp_message(&mut wide, false, &AsnLength::Bits32)
         .or_else(|_| parse_bgp_message(&mut narrow, false, &AsnLength::Bits16))
         .map_err(Into::into)
+}
+
+/// A `[[peer_ranges]]` entry named `loopback` for the peer AS of these
+/// tests. Peer-side sockets bind to other addresses of the loopback /8 to
+/// connect from inside or outside it.
+#[cfg(target_os = "linux")]
+fn test_range(prefix: &str, max_peers: u32) -> PeerRangeConfig {
+    PeerRangeConfig {
+        name: "loopback".to_string(),
+        prefix: prefix.to_string(),
+        remote_as: PEER_AS,
+        local_as: None,
+        max_peers,
+        hold_time_secs: 30,
+        route_refresh: true,
+        password: None,
+        tcp_ao_keys: vec![],
+    }
+}
+
+/// Starts focld on 127.0.0.1:`port` with `peers` configured and `range`
+/// taking dynamic peers.
+#[cfg(target_os = "linux")]
+async fn start_range_service(
+    temp: &tempfile::TempDir,
+    port: u16,
+    peers: Vec<PeerConfig>,
+    range: PeerRangeConfig,
+) -> Result<BgpService> {
+    let cfg = FoclConfig {
+        global: GlobalConfig {
+            asn: FOCL_AS,
+            router_id: "192.0.2.1".to_string(),
+            listen: true,
+            listen_addr: format!("127.0.0.1:{port}"),
+            control_socket: temp.path().join("focld.sock"),
+            log_level: "warn".to_string(),
+        },
+        peers,
+        peer_ranges: vec![range],
+        prefixes: vec![],
+        archive: ArchiveConfig {
+            enabled: false,
+            ..ArchiveConfig::default()
+        },
+        // These sessions are not exported to a station; `[bmp]` stays off.
+        bmp: BmpConfig::default(),
+    };
+    let (event_tx, _events) = broadcast::channel(16);
+    BgpService::new(&cfg, event_tx).await
+}
+
+/// A peer-side socket that connects from `source`.
+#[cfg(target_os = "linux")]
+fn socket_from(source: [u8; 4]) -> Result<TcpSocket> {
+    let socket = TcpSocket::new_v4()?;
+    socket.bind(SocketAddr::from((source, 0)))?;
+    Ok(socket)
+}
+
+/// Completes the peer side of the OPEN/KEEPALIVE exchange on `stream` and
+/// reads up to focld's IPv4 End-of-RIB, which it sends once the session is
+/// established (no prefixes are configured).
+async fn open_session(stream: &mut TcpStream) -> Result<()> {
+    assert!(matches!(read_message(stream).await?, BgpMessage::Open(_)));
+    write_message(stream, &peer_open()).await?;
+    assert!(matches!(read_message(stream).await?, BgpMessage::KeepAlive));
+    write_message(stream, &BgpMessage::KeepAlive).await?;
+    let eor = read_message(stream).await?;
+    assert!(ipv4_eor(&eor), "expected End-of-RIB, got {eor:?}");
+    Ok(())
+}
+
+/// Connects from `source` to focld on 127.0.0.1:`port` and establishes a
+/// session.
+#[cfg(target_os = "linux")]
+async fn establish_session_from(source: [u8; 4], port: u16) -> Result<TcpStream> {
+    let listener = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = timeout(
+        Duration::from_secs(5),
+        socket_from(source)?.connect(listener),
+    )
+    .await
+    .context("connect timed out")??;
+    open_session(&mut stream).await?;
+    Ok(stream)
+}
+
+/// Polls `condition` for up to five seconds.
+async fn eventually<F, Fut>(what: &str, mut condition: F) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    for _ in 0..100 {
+        if condition().await {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    anyhow::bail!("timed out waiting until {what}")
+}
+
+/// A connection from inside a range becomes a dynamic peer of that range
+/// for as long as its session lasts. A configured peer inside the range is
+/// still matched as itself.
+#[tokio::test]
+#[cfg(target_os = "linux")]
+async fn range_peers_get_a_session_and_are_forgotten_when_it_ends() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let port = StdTcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    let bgp = start_range_service(
+        &temp,
+        port,
+        vec![test_peer(port, 30)],
+        test_range("127.0.0.0/24", 8),
+    )
+    .await?;
+
+    let _configured = establish_session_from([127, 0, 0, 1], port).await?;
+    let mut second = establish_session_from([127, 0, 0, 2], port).await?;
+    let _third = establish_session_from([127, 0, 0, 3], port).await?;
+
+    let peers = bgp.peer_list().await;
+    let listed: Vec<(&str, Option<&str>)> = peers
+        .iter()
+        .map(|peer| (peer.address.as_str(), peer.range.as_deref()))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("127.0.0.1", None),
+            ("127.0.0.2", Some("loopback")),
+            ("127.0.0.3", Some("loopback")),
+        ]
+    );
+    for peer in &peers {
+        assert!(matches!(peer.state, PeerState::Established), "{peer:?}");
+    }
+    let dynamic = &peers[1];
+    assert_eq!((dynamic.remote_as, dynamic.local_as), (PEER_AS, FOCL_AS));
+    assert!(dynamic.passive);
+    assert_eq!(dynamic.auth_mode, PeerAuthMode::None);
+
+    // Its routes land in its own Adj-RIB-In.
+    write_message(
+        &mut second,
+        &announce_v4("203.0.113.0/24", "127.0.0.2".parse()?),
+    )
+    .await?;
+    eventually("the dynamic peer's route is in its Adj-RIB-In", || async {
+        bgp.rib_in("127.0.0.2")
+            .await
+            .is_ok_and(|prefixes| prefixes == ["203.0.113.0/24"])
+    })
+    .await?;
+
+    drop(second);
+    eventually("the dynamic peer is forgotten", || async {
+        bgp.peer_show("127.0.0.2").await.is_none()
+    })
+    .await?;
+    assert!(bgp.rib_in("127.0.0.2").await.is_err());
+    assert!(bgp.peer_show("127.0.0.3").await.is_some());
+    assert!(bgp.peer_show("127.0.0.1").await.is_some());
+    Ok(())
+}
+
+/// `max_peers` caps the peers a range holds at once. A peer that has a
+/// session can still replace it, and the replacement starts from an empty
+/// Adj-RIB-In.
+#[tokio::test]
+#[cfg(target_os = "linux")]
+async fn a_full_range_refuses_new_peers_but_not_a_reconnect() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let port = StdTcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    let listener = SocketAddr::from(([127, 0, 0, 1], port));
+    let bgp = start_range_service(&temp, port, vec![], test_range("127.0.0.0/24", 1)).await?;
+
+    let mut first = establish_session_from([127, 0, 0, 2], port).await?;
+    write_message(
+        &mut first,
+        &announce_v4("203.0.113.0/24", "127.0.0.2".parse()?),
+    )
+    .await?;
+    eventually("the first session's route is in the Adj-RIB-In", || async {
+        bgp.rib_in("127.0.0.2")
+            .await
+            .is_ok_and(|prefixes| !prefixes.is_empty())
+    })
+    .await?;
+
+    assert!(
+        !receives_open(socket_from([127, 0, 0, 3])?, listener).await,
+        "a range at max_peers took another peer"
+    );
+    assert!(bgp.peer_show("127.0.0.3").await.is_none());
+
+    let _again = establish_session_from([127, 0, 0, 2], port).await?;
+    assert!(
+        bgp.rib_in("127.0.0.2").await?.is_empty(),
+        "the replaced session's routes leaked into the new one"
+    );
+    // The replaced session is closed (past the IPv6 End-of-RIB it still has
+    // unread), and its end does not take the peer the new session holds.
+    timeout(Duration::from_secs(5), async {
+        let mut buf = [0u8; 64];
+        while matches!(first.read(&mut buf).await, Ok(read) if read > 0) {}
+    })
+    .await
+    .context("the replaced session stayed open")?;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let peer = bgp
+        .peer_show("127.0.0.2")
+        .await
+        .context("the reconnected peer was forgotten")?;
+    assert!(matches!(peer.state, PeerState::Established));
+    Ok(())
+}
+
+/// A connection that completes TCP and then says nothing must not keep its
+/// `max_peers` slot: an attacker inside a range could otherwise lock the whole
+/// range out by opening `max_peers` silent connections. The handshake deadline
+/// is the peer's hold time, so this test uses the minimum (3 s).
+#[tokio::test]
+#[cfg(target_os = "linux")]
+async fn a_silent_connection_is_dropped_at_the_handshake_deadline() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let port = StdTcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    let listener = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut range = test_range("127.0.0.0/24", 1);
+    range.hold_time_secs = 3;
+    let bgp = start_range_service(&temp, port, vec![], range).await?;
+
+    // Opens the only slot and never sends OPEN or anything else.
+    let silent = timeout(
+        Duration::from_secs(5),
+        socket_from([127, 0, 0, 2])?.connect(listener),
+    )
+    .await
+    .context("connect timed out")??;
+    eventually("the silent connection claims the only slot", || async {
+        bgp.peer_show("127.0.0.2").await.is_some()
+    })
+    .await?;
+    assert!(
+        !receives_open(socket_from([127, 0, 0, 3])?, listener).await,
+        "the range admitted a second peer beyond max_peers"
+    );
+
+    eventually(
+        "the silent peer is dropped at the handshake deadline",
+        || async { bgp.peer_show("127.0.0.2").await.is_none() },
+    )
+    .await?;
+    #[cfg(target_os = "linux")]
+    {
+        // The deadline must release the socket, not only the slot: while this
+        // peer stays connected, an aborted framing task closes the accepted
+        // socket, while a leaked one keeps it ESTABLISHED on the server port.
+        let mut open = 1;
+        for _ in 0..40 {
+            open = open_session_sockets(port);
+            if open == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            open, 0,
+            "the timed-out session's socket is still open: its framing task outlived the session"
+        );
+    }
+    let _accepted = establish_session_from([127, 0, 0, 3], port).await?;
+    drop(silent);
+    Ok(())
+}
+
+/// Counts sockets in `/proc/net/tcp` whose local port is `port`, that are not
+/// just listening, and that still have an owning descriptor (inode != 0).
+///
+/// A session socket that closed properly can sit in `FIN_WAIT2` with no
+/// descriptor (the kernel keeps the orphan entry), so the state alone proves
+/// nothing: the inode is what tells a leaked reader apart from a closed socket.
+#[cfg(target_os = "linux")]
+fn open_session_sockets(port: u16) -> usize {
+    let Ok(table) = std::fs::read_to_string("/proc/net/tcp") else {
+        return 0;
+    };
+    let suffix = format!(":{port:04X}");
+    table
+        .lines()
+        .skip(1)
+        .filter(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let (Some(local), Some(state), Some(inode)) =
+                (fields.get(1), fields.get(3), fields.get(9))
+            else {
+                return false;
+            };
+            local.ends_with(&suffix) && matches!(*state, "01" | "04" | "05" | "08") && *inode != "0"
+        })
+        .count()
+}
+
+/// The handshake deadline covers the KEEPALIVE too: a peer that sends OPEN and
+/// then stalls must not keep its slot either.
+#[tokio::test]
+#[cfg(target_os = "linux")]
+async fn a_stalled_keepalive_is_dropped_at_the_handshake_deadline() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let port = StdTcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    let listener = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut range = test_range("127.0.0.0/24", 1);
+    range.hold_time_secs = 3;
+    let bgp = start_range_service(&temp, port, vec![], range).await?;
+
+    let mut stalled = timeout(
+        Duration::from_secs(5),
+        socket_from([127, 0, 0, 2])?.connect(listener),
+    )
+    .await
+    .context("connect timed out")??;
+    assert!(matches!(
+        read_message(&mut stalled).await?,
+        BgpMessage::Open(_)
+    ));
+    write_message(&mut stalled, &peer_open()).await?;
+    // focld answers with its own KEEPALIVE; ours never comes.
+    assert!(matches!(
+        read_message(&mut stalled).await?,
+        BgpMessage::KeepAlive
+    ));
+
+    eventually(
+        "the stalled peer is dropped at the handshake deadline",
+        || async { bgp.peer_show("127.0.0.2").await.is_none() },
+    )
+    .await?;
+    let _accepted = establish_session_from([127, 0, 0, 3], port).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg(target_os = "linux")]
+async fn connections_from_outside_every_range_are_refused() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let port = StdTcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    let listener = SocketAddr::from(([127, 0, 0, 1], port));
+    let _bgp = start_range_service(&temp, port, vec![], test_range("127.0.0.128/25", 8)).await?;
+
+    assert!(!receives_open(socket_from([127, 0, 0, 2])?, listener).await);
+    assert!(receives_open(socket_from([127, 0, 0, 200])?, listener).await);
+    Ok(())
+}
+
+/// A range's TCP-MD5 key covers its whole prefix: a signed connection from
+/// any address in it gets a session, an unsigned or wrongly signed one does
+/// not. Installing the peer-side key needs CAP_NET_ADMIN, as in
+/// `passive_session_with_md5_completes_the_handshake`.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn range_with_md5_takes_signed_peers_only() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let port = StdTcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    let listener = SocketAddr::from(([127, 0, 0, 1], port));
+    let range = PeerRangeConfig {
+        password: Some(MD5_PASSWORD.to_string()),
+        ..test_range("127.0.0.0/24", 8)
+    };
+    let bgp = start_range_service(&temp, port, vec![], range).await?;
+
+    let signed = socket_from([127, 0, 0, 2])?;
+    signed
+        .set_md5_signature(&listener, MD5_PASSWORD)
+        .context("installing the peer-side TCP-MD5 key (needs CAP_NET_ADMIN)")?;
+    let mut stream = timeout(Duration::from_secs(5), signed.connect(listener))
+        .await
+        .context("the MD5-keyed peer could not connect: the listener has no prefix key")??;
+    open_session(&mut stream).await?;
+    let peer = bgp
+        .peer_show("127.0.0.2")
+        .await
+        .context("the signed peer has no session")?;
+    assert_eq!(peer.auth_mode, PeerAuthMode::Md5);
+    assert_eq!(peer.range.as_deref(), Some("loopback"));
+
+    assert!(!receives_open(socket_from([127, 0, 0, 3])?, listener).await);
+    let wrong = socket_from([127, 0, 0, 4])?;
+    wrong.set_md5_signature(&listener, "not-the-password")?;
+    assert!(!receives_open(wrong, listener).await);
+    Ok(())
+}
+
+/// A range's TCP-AO keys cover its whole prefix, and the accepted connection
+/// is verified to be TCP-AO protected.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn range_with_tcp_ao_takes_signed_peers_only() -> Result<()> {
+    if !tcp_ao_or_skip("range_with_tcp_ao_takes_signed_peers_only") {
+        return Ok(());
+    }
+    let temp = tempfile::tempdir()?;
+    let port = StdTcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    let listener = SocketAddr::from(([127, 0, 0, 1], port));
+    let algorithm = TcpAoAlgorithm::HmacSha1_96;
+    let range = PeerRangeConfig {
+        tcp_ao_keys: focl_ao_keys(algorithm),
+        ..test_range("127.0.0.0/24", 8)
+    };
+    let bgp = start_range_service(&temp, port, vec![], range).await?;
+
+    let signed = socket_from([127, 0, 0, 2])?;
+    signed.set_tcp_ao_keys(&listener, &peer_ao_keys(algorithm, AO_SECRET))?;
+    let mut stream = timeout(Duration::from_secs(5), signed.connect(listener))
+        .await
+        .context("the TCP-AO peer could not connect: the listener has no prefix key")??;
+    assert_peer_side_tcp_ao(&stream)?;
+    open_session(&mut stream).await?;
+    let peer = bgp
+        .peer_show("127.0.0.2")
+        .await
+        .context("the signed peer has no session")?;
+    assert_eq!(peer.auth_mode, PeerAuthMode::TcpAo);
+
+    assert!(!receives_open(socket_from([127, 0, 0, 3])?, listener).await);
+    let wrong = socket_from([127, 0, 0, 4])?;
+    wrong.set_tcp_ao_keys(&listener, &peer_ao_keys(algorithm, "not-the-secret"))?;
+    assert!(!receives_open(wrong, listener).await);
+    Ok(())
 }
 
 #[test]
