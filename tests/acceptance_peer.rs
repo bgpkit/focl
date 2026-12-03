@@ -1880,6 +1880,45 @@ async fn a_full_range_refuses_new_peers_but_not_a_reconnect() -> Result<()> {
     Ok(())
 }
 
+/// A connection that completes TCP and then says nothing must not keep its
+/// `max_peers` slot: an attacker inside a range could otherwise lock the whole
+/// range out by opening `max_peers` silent connections. The handshake deadline
+/// is the peer's hold time, so this test uses the minimum (3 s).
+#[tokio::test]
+async fn a_silent_connection_is_dropped_at_the_handshake_deadline() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let port = StdTcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    let listener = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut range = test_range("127.0.0.0/24", 1);
+    range.hold_time_secs = 3;
+    let bgp = start_range_service(&temp, port, vec![], range).await?;
+
+    // Opens the only slot and never sends OPEN or anything else.
+    let silent = timeout(
+        Duration::from_secs(5),
+        socket_from([127, 0, 0, 2])?.connect(listener),
+    )
+    .await
+    .context("connect timed out")??;
+    eventually("the silent connection claims the only slot", || async {
+        bgp.peer_show("127.0.0.2").await.is_some()
+    })
+    .await?;
+    assert!(
+        !receives_open(socket_from([127, 0, 0, 3])?, listener).await,
+        "the range admitted a second peer beyond max_peers"
+    );
+
+    eventually(
+        "the silent peer is dropped at the handshake deadline",
+        || async { bgp.peer_show("127.0.0.2").await.is_none() },
+    )
+    .await?;
+    let _accepted = establish_session_from([127, 0, 0, 3], port).await?;
+    drop(silent);
+    Ok(())
+}
+
 #[tokio::test]
 async fn connections_from_outside_every_range_are_refused() -> Result<()> {
     let temp = tempfile::tempdir()?;

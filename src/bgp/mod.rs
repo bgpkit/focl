@@ -20,7 +20,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::{broadcast, mpsc, Mutex, RwLock};
 use tokio::task::JoinHandle;
-use tokio::time::{sleep, timeout, Instant};
+use tokio::time::{sleep, timeout, timeout_at, Instant};
 
 use crate::archive::types::{
     PeerStateRecordInput, RibSnapshotInput, SnapshotPeer, SnapshotRoute, UpdateRecordInput,
@@ -743,12 +743,8 @@ impl BgpService {
         let v6_only = local_addr.is_ipv6() && listener_v6_only(socket.as_raw_fd());
         let mut listener_keys = listener_auth_keys(peers);
         listener_keys.extend(range_auth_keys(&self.inner.ranges));
-        let (unkeyed, failures) = install_listener_auth_keys(
-            local_addr,
-            socket.as_raw_fd(),
-            &listener_keys,
-            v6_only,
-        );
+        let (unkeyed, failures) =
+            install_listener_auth_keys(local_addr, socket.as_raw_fd(), &listener_keys, v6_only);
         // Record a key that never reached the socket, and a passive peer that
         // can never connect, where `focl peer show` reads it instead of
         // leaving it to the startup log.
@@ -778,6 +774,10 @@ impl BgpService {
         tokio::spawn(async move {
             loop {
                 match listener.accept().await {
+                    // One connection at a time: `accept_inbound` awaits the
+                    // session it replaces before the next accept, and the
+                    // per-peer generation counter that decides which session
+                    // may forget a dynamic peer relies on that ordering.
                     Ok((stream, remote)) => service.accept_inbound(stream, remote, &unkeyed).await,
                     Err(error) => tracing::warn!(error=%error, "global BGP listener accept failed"),
                 }
@@ -1087,6 +1087,9 @@ impl BgpService {
         });
         self.set_peer_state(&peer.address, PeerState::OpenSent, None, None)
             .await;
+        // Bound the whole pre-Established exchange: a silent connection must
+        // not hold its dynamic peer slot until the kernel closes the socket.
+        let handshake_deadline = Instant::now() + pre_open_timeout(peer.hold_time_secs);
 
         let local_as = peer.local_as.unwrap_or(self.inner.global_asn);
         // RFC 4271 s4.2: the OPEN carries the configured hold time as-is; 0 is
@@ -1102,7 +1105,7 @@ impl BgpService {
         // later would describe a different session than the one that came up.
         let sent_open = write_bgp_message(&mut writer, &open, AsnLength::Bits32).await?;
 
-        let incoming = next_bgp_message(&mut msg_rx).await?;
+        let incoming = handshake_message(&mut msg_rx, handshake_deadline, "OPEN").await?;
         let BgpMessage::Open(remote_open) = incoming.message else {
             return Err(anyhow!("expected OPEN from peer"));
         };
@@ -1118,7 +1121,7 @@ impl BgpService {
         self.set_peer_state(&peer.address, PeerState::OpenConfirm, None, None)
             .await;
         write_bgp_message(&mut writer, &BgpMessage::KeepAlive, AsnLength::Bits32).await?;
-        let incoming = next_bgp_message(&mut msg_rx).await?;
+        let incoming = handshake_message(&mut msg_rx, handshake_deadline, "KEEPALIVE").await?;
         if !matches!(incoming.message, BgpMessage::KeepAlive) {
             return Err(anyhow!("expected KEEPALIVE from peer after OPEN"));
         }
@@ -2151,6 +2154,44 @@ fn reset_hold_deadline(hold_time: u16) -> Option<Instant> {
     (hold_time != 0).then(|| Instant::now() + Duration::from_secs(u64::from(hold_time)))
 }
 
+/// The default hold time, used as the handshake bound when a peer disables the
+/// session timers (`hold_time_secs = 0`).
+const DEFAULT_HOLD_TIME_SECS: u16 = 90;
+
+/// How long a connection may take to complete the OPEN/KEEPALIVE exchange.
+///
+/// A connection that completes TCP and then says nothing would otherwise hold
+/// its `max_peers` slot, its runtime peer entry and its Adj-RIB-In until the
+/// kernel gives up on the socket, which an attacker inside a range can turn
+/// into a lockout by opening `max_peers` silent connections. The configured
+/// hold time bounds the exchange; a peer that disables the session timers
+/// still gets the default hold time, because this is an admission guard, not a
+/// session timer.
+fn pre_open_timeout(hold_time_secs: u16) -> Duration {
+    let secs = if hold_time_secs == 0 {
+        DEFAULT_HOLD_TIME_SECS
+    } else {
+        hold_time_secs
+    };
+    Duration::from_secs(u64::from(secs))
+}
+
+/// Reads one message of the pre-Established exchange under the handshake
+/// deadline. `mpsc::Receiver::recv` is cancel-safe, so an expired deadline
+/// cannot consume part of a frame.
+async fn handshake_message(
+    rx: &mut mpsc::Receiver<Result<ReceivedMessage>>,
+    deadline: Instant,
+    expected: &str,
+) -> Result<ReceivedMessage> {
+    match timeout_at(deadline, next_bgp_message(rx)).await {
+        Ok(message) => message,
+        Err(_) => Err(anyhow!(
+            "peer did not send {expected} before the handshake deadline"
+        )),
+    }
+}
+
 /// RFC 4271 End-of-RIB: an empty UPDATE marks one family's initial or refreshed
 /// table as complete. IPv4 uses the classic empty UPDATE, IPv6 the MP_UNREACH
 /// form with no NLRI.
@@ -2773,9 +2814,7 @@ fn unreachable_ranges(
 ) -> Vec<&PeerRange> {
     ranges
         .iter()
-        .filter(|range| {
-            listener_key_addr(listener, range.network.network(), v6_only).is_none()
-        })
+        .filter(|range| listener_key_addr(listener, range.network.network(), v6_only).is_none())
         .collect()
 }
 
@@ -3791,6 +3830,18 @@ mod tests {
         assert_eq!(negotiate_hold_time(90, 0), 0);
         assert_eq!(negotiate_hold_time(90, 180), 90);
         assert_eq!(negotiate_hold_time(30, 30), 30);
+    }
+
+    #[test]
+    fn the_handshake_deadline_follows_the_hold_time_with_a_floor_for_disabled_timers() {
+        assert_eq!(pre_open_timeout(90), Duration::from_secs(90));
+        assert_eq!(pre_open_timeout(3), Duration::from_secs(3));
+        // `hold_time_secs = 0` disables the session timers; it must not disable
+        // the guard that keeps a silent connection from holding a peer slot.
+        assert_eq!(
+            pre_open_timeout(0),
+            Duration::from_secs(u64::from(DEFAULT_HOLD_TIME_SECS))
+        );
     }
 
     #[test]

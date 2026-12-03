@@ -22,6 +22,11 @@ All notable changes to this project will be documented in this file.
 
 ### Bug fixes
 
+* **A silent connection cannot hold a dynamic peer slot** - the OPEN/KEEPALIVE exchange now runs
+  under a deadline equal to the peer's or range's configured hold time (the default hold time, 90 s,
+  when a peer disables the session timers). Before, a host inside a range could complete TCP and
+  send nothing, holding one `max_peers` slot until the kernel closed the socket; `max_peers` such
+  connections locked the whole range out.
 * **A replaced session leaves nothing behind** - when an accepted connection replaces a peer's running session, focld now waits for the old session to stop and then clears its Adj-RIB-In and runtime-change handle. Before, the aborted session skipped its own cleanup, and its routes carried over into the new session.
 * **`focl peer list` order** - peers are listed in address order instead of in hash map order.
 
